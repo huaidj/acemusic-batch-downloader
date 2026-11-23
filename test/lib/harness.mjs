@@ -150,6 +150,12 @@ globalThis.__ACEDL_TEST_MODE__ = true;
       let reply = { ok: !fixture.offline };
       if (msg.type === 'ACE_HOST_TIDY') flags.acedlTestTidyCalls = String(Number(flags.acedlTestTidyCalls || 0) + 1);
       if (msg.type === 'ACE_HOST_MOVE') flags.acedlTestMoveCalls = String(Number(flags.acedlTestMoveCalls || 0) + 1);
+      if (msg.type === 'ACE_HOST_BROWSER_INTAKE') {
+        const calls = JSON.parse(flags.acedlTestIntakes || '[]');
+        calls.push({ root: msg.root, files: msg.files });
+        flags.acedlTestIntakes = JSON.stringify(calls);
+        reply = { ok: !fixture.offline, data: { ok: !fixture.offline, received: msg.files.length, copied: msg.files.length, skipped: 0, failed: 0 } };
+      }
       if (msg.type === 'ACE_AGENT_STATUS') reply = { ok: true, host: { ok: !fixture.offline, downloadsRoot: fixture.root || '' } };
       else if (msg.type === 'ACE_HOST_LIST') {
         flags.acedlTestNativeLists = String(Number(flags.acedlTestNativeLists || 0) + 1);

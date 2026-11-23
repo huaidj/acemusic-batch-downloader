@@ -387,6 +387,13 @@ internal static class Program
     private static readonly string StateDir = Environment.GetEnvironmentVariable("ACE_STATE_DIR") ?? Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AceMusicDL");
 
+    private static string CliScriptPath()
+    {
+        // Versioned tool bundles can share runtime state with an active older host.
+        string bundled = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "agent", "cli.mjs");
+        return File.Exists(bundled) ? bundled : Path.Combine(StateDir, "agent", "cli.mjs");
+    }
+
     // export { name:"session"|"history", data:object } → %LOCALAPPDATA%\AceMusicDL\<name>.json
     private static Dictionary<string, object> Export(Dictionary<string, object> request)
     {
@@ -519,7 +526,7 @@ internal static class Program
     {
         string node = FindNode();
         if (node == null) return Error("找不到 node.exe，CLI 需要 Node.js");
-        string script = Path.Combine(StateDir, "agent", "cli.mjs");
+        string script = CliScriptPath();
         if (!File.Exists(script)) return Error("找不到 CLI：" + script + "（請重跑 native\\install-host.ps1）");
         bool commit = request.ContainsKey("commit") && Convert.ToBoolean(request["commit"]);
         var psi = new ProcessStartInfo(node);
@@ -579,7 +586,7 @@ internal static class Program
     {
         string node = FindNode();
         if (node == null) return Error("找不到 node.exe，CLI 需要 Node.js");
-        string script = Path.Combine(StateDir, "agent", "cli.mjs");
+        string script = CliScriptPath();
         if (!File.Exists(script)) return Error("找不到 CLI：" + script + "（請重跑 native\\install-host.ps1）");
         var psi = new ProcessStartInfo(node);
         psi.UseShellExecute = false;

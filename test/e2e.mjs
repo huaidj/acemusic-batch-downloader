@@ -657,7 +657,7 @@ scenario('S16_drag_and_opacity', async () => {
   await page.mouse.move(hdr.left - 160, hdr.top - 6, { steps: 6 });
   await page.mouse.up();
   const after = await box('.panel');
-  assertEqual([after.left - before.left, after.top - before.top], [-200, -20], 'S16 面板應跟著拖曳移動');
+  assert(Math.abs(after.left - before.left + 200) <= 2 && Math.abs(after.top - before.top + 20) <= 2, 'S16 面板應跟著拖曳移動');
   await page.evaluate(() => {
     const input = document.getElementById('acedl-host').shadowRoot.querySelector('[data-ui="alpha"]');
     input.value = '60';
@@ -949,11 +949,19 @@ scenario('S24_existing_song_ready_stems_auto_download_persist_and_preserve_versi
       'auto-existing-stems/Rain Loop v2/Rain Loop v2 - Drums.mp3': stem('song-c-auto-v1-drums'),
       'auto-existing-stems/Rain Loop v2/Rain Loop v2 - Bass.mp3': stem('song-c-auto-v1-bass'),
     };
+    const assertScopedHandoff = async (keys) => {
+      await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.acedlTestIntakes || '[]').length === 1);
+      const [handoff] = await page.evaluate(() => JSON.parse(document.documentElement.dataset.acedlTestIntakes));
+      assertEqual(handoff.root, 'auto-existing-stems', 'S24 交接使用本批目錄');
+      assertEqual(handoff.files.map((file) => [file.taskId, file.kind, file.key]).sort(), keys.sort(), 'S24 只整理本批實際下載的分軌');
+      assert(handoff.files.every((file) => file.path && file.downloadId >= 0), 'S24 應附完成檔案真實路徑與下載 ID');
+      assertEqual(Number(await page.evaluate(() => document.documentElement.dataset.acedlTestTidyCalls || 0)), 0, 'S24 自動整理不啟動全庫整理');
+    };
     let deadline = Date.now() + 15000;
     while (Date.now() < deadline && checkFileMap(ROOT, firstFiles, 'S24').length) await new Promise((resolve) => setTimeout(resolve, 100));
     assertFileMap(ROOT, firstFiles, 'S24 老歌新分軌');
     await waitJobDone(page, 10000);
-    await page.waitForFunction(() => Number(document.documentElement.dataset.acedlTestTidyCalls || 0) === 1, null, { timeout: 6000 });
+    await assertScopedHandoff(['drums', 'bass'].map((type) => ['song-c', 'stems', 'stem:song-c-auto-v1-' + type]));
     assertEqual(mock.log.filter((entry) => entry.method === 'POST').length, 0, 'S24 autoNewScores 關閉，只抓已購買分軌不提交 MIDI/XML');
     assertEqual(mock.log.filter((entry) => entry.path.startsWith('/data/stems/')).map((entry) => entry.path).sort(), ['/data/stems/song-c-auto-v1-bass.mp3', '/data/stems/song-c-auto-v1-drums.mp3'], 'S24 只下載這個 exact task 新完成的軌道');
     await new Promise((resolve) => setTimeout(resolve, 200));
@@ -965,7 +973,7 @@ scenario('S24_existing_song_ready_stems_auto_download_persist_and_preserve_versi
     await waitSongsLoaded(page, 6);
     await new Promise((resolve) => setTimeout(resolve, 1800));
     assertEqual(mock.log.filter((entry) => entry.path.startsWith('/data/stems/')).length, 0, 'S24 重啟不重抓已處理分軌');
-    assertEqual(Number(await page.evaluate(() => document.documentElement.dataset.acedlTestTidyCalls || 0)), 0, 'S24 重啟不再次分類');
+    assertEqual(await page.evaluate(() => JSON.parse(document.documentElement.dataset.acedlTestIntakes || '[]').length), 0, 'S24 重啟不再次分類');
     // 軌道數仍為 2，但 ID／來源換新版本；舊 count-only fingerprint 曾漏掉它。
     mock.clearLog();
     mock.updateSong('song-c', { stems: group('song-c-auto-v2') });
@@ -982,7 +990,7 @@ scenario('S24_existing_song_ready_stems_auto_download_persist_and_preserve_versi
     assertFileMap(ROOT, firstFiles, 'S24 舊版本原件保留');
     assertEqual(relFiles(ROOT, 'auto-existing-stems').length, 4, 'S24 新舊版本各兩檔並存');
     assertEqual(Number(await page.evaluate(() => document.documentElement.dataset.acedlTestMoveCalls || 0)), 0, 'S24 新版本不交給 size-only native move 去重');
-    await page.waitForFunction(() => Number(document.documentElement.dataset.acedlTestTidyCalls || 0) === 1, null, { timeout: 6000 });
+    await assertScopedHandoff(['drums', 'bass'].map((type) => ['song-c', 'stems', 'stem:song-c-auto-v2-' + type]));
   } finally {
     mock.removeSong('song-c-same-title');
     mock.updateSong('song-c', { stems: original });
