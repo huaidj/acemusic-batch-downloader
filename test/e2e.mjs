@@ -1296,6 +1296,14 @@ scenario('S31_intake_recovery_preserves_downloaded_files_across_reload', async (
   await setOption(page, 'autoStems', false);
   await setOption(page, 'autoOrganize', true);
   await setRootFolder(page, root);
+  const autoIntake = page.locator('[data-intake-auto]');
+  const waitAutoIntake = (enabled) => page.waitForFunction((expected) => {
+    const toggle = document.getElementById('acedl-host')?.shadowRoot?.querySelector('[data-intake-auto]');
+    return toggle && !toggle.disabled && toggle.checked === expected;
+  }, enabled);
+  await waitAutoIntake(true);
+  await autoIntake.click();
+  await waitAutoIntake(false);
   const retry = page.locator('[data-act="intake-retry"]');
   assert(await retry.isHidden(), 'S31 沒有待整理檔案時收起補整理');
   await page.locator('[data-act="select-none"]').click();
@@ -1303,11 +1311,21 @@ scenario('S31_intake_recovery_preserves_downloaded_files_across_reload', async (
   await clickDownload(page);
   const download = await waitJobDone(page, 10000);
   assertEqual(download.counts, { done: 1, failed: 0, skipped: 0, total: 1 }, 'S31 整理工具離線時仍下載完成');
-  await page.waitForFunction(() => /待整理 1/.test(document.getElementById('acedl-host')?.shadowRoot?.querySelector('[data-intake-summary]')?.textContent || ''));
+  const waitIntakeHint = (pattern) => page.waitForFunction((expected) => {
+    const summary = document.getElementById('acedl-host')?.shadowRoot?.querySelector('[data-intake-summary]')?.textContent;
+    return new RegExp(expected).test(summary || '');
+  }, pattern);
+  await waitIntakeHint('待整理 1.*已暫停');
+  await autoIntake.click();
+  await waitAutoIntake(true);
+  await waitIntakeHint('待整理 1.*下次檢查');
+  await autoIntake.click();
+  await waitAutoIntake(false);
 
   await page.reload({ waitUntil: 'domcontentloaded' });
   await openPanel(page);
-  await page.waitForFunction(() => /recovery-offline.*待整理 1/.test(document.getElementById('acedl-host')?.shadowRoot?.querySelector('[data-intake-summary]')?.textContent || ''));
+  await waitAutoIntake(false);
+  await waitIntakeHint('recovery-offline.*待整理 1.*已暫停');
   const before = snapshotFiles(ROOT);
   mock.clearLog();
   await swEval(context, () => {
@@ -1330,6 +1348,10 @@ scenario('S31_intake_recovery_preserves_downloaded_files_across_reload', async (
     assertEqual(handoff.files.map(({ taskId, kind }) => ({ taskId, kind })), [{ taskId: 'song-a', kind: 'mp3' }], 'S31 只補整理原來的歌曲');
   } finally {
     await swEval(context, () => { globalThis.__acedlTestNativeReply = null; });
+    const settings = page.locator('[data-download-settings]');
+    if (!(await settings.evaluate((node) => node.open))) await settings.locator('summary').first().click();
+    if (!(await autoIntake.isChecked())) await autoIntake.click();
+    await waitAutoIntake(true);
   }
 });
 

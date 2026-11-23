@@ -283,8 +283,16 @@ const INTAKE_QUEUE_KEY = 'aceBrowserIntakeQueueV1';
 const INTAKE_QUEUE_LIMIT = 2000;
 const INTAKE_QUEUE_CHAR_LIMIT = 512 * 1024;
 const INTAKE_RETRY_SIZE = 40;
+const INTAKE_AUTO_KEY = 'aceBrowserIntakeAutoV1';
+const INTAKE_AUTO_ALARM = 'ace-browser-intake-auto';
+const INTAKE_AUTO_SIZE = 12;
+const INTAKE_AUTO_DELAYS = [30_000, 60_000, 120_000, 300_000, 900_000, 1_800_000];
 let intakeMutation = Promise.resolve();
 let intakeBusy = false;
+let autoIntakeMutation = Promise.resolve();
+let autoIntakeRunning = false;
+
+function foregroundIntakeActivity() { return nativePending.size > 0 || pending.size > 0; }
 
 function intakePathKey(value) {
   if (typeof value !== 'string' || value.length > 32767 || !/^[a-z]:[\\/]/i.test(value) || /[\x00-\x1f]/.test(value) || value.slice(2).includes(':')) return '';
@@ -370,10 +378,105 @@ function updateIntakeQueue(update) {
       throw Object.assign(new Error('待整理清單已滿，請先補整理現有批次'), { code: 'INTAKE_QUEUE_FULL' });
     }
     await chrome.storage.local.set({ [INTAKE_QUEUE_KEY]: { version: 1, entries: [...entries.values()] } });
+    syncAutoIntake().catch(() => {});
     return value;
   });
   intakeMutation = mutation.catch(() => {});
   return mutation;
+}
+
+async function readAutoIntake() {
+  const value = (await chrome.storage.local.get([INTAKE_AUTO_KEY]))[INTAKE_AUTO_KEY];
+  const attempt = Number.isSafeInteger(value?.attempt) && value.attempt > 0 ? Math.min(value.attempt, INTAKE_AUTO_DELAYS.length - 1) : 0;
+  return { enabled: value?.enabled !== false, attempt,
+    nextAt: Number.isSafeInteger(value?.nextAt) && value.nextAt > 0 ? value.nextAt : null,
+    blocked: value?.blocked === 'HOST_UPGRADE_REQUIRED' ? value.blocked : null };
+}
+
+function withAutoIntakeMutation(work) {
+  const mutation = autoIntakeMutation.then(work);
+  autoIntakeMutation = mutation.catch(() => {});
+  return mutation;
+}
+
+async function setAutoIntakeAlarm(nextAt) {
+  const alarm = await chrome.alarms.get(INTAKE_AUTO_ALARM);
+  if (!nextAt) {
+    if (alarm) await chrome.alarms.clear(INTAKE_AUTO_ALARM);
+  } else if (!alarm || alarm.scheduledTime < nextAt - 1000 || alarm.scheduledTime > nextAt + INTAKE_AUTO_DELAYS[0]) {
+    // A cold worker may start because a due one-shot already disappeared from Chrome's alarm store.
+    // Restore a fallback wake without advancing the persisted deadline and invalidating that event.
+    await chrome.alarms.create(INTAKE_AUTO_ALARM, { when: nextAt > Date.now() ? nextAt : Date.now() + INTAKE_AUTO_DELAYS[0] });
+  }
+}
+
+function syncAutoIntake({ enabled, wakeBlocked = false, result, elapsedAlarm = false, restoreOverdue = false, booting = false } = {}) {
+  return withAutoIntakeMutation(async () => {
+    const before = await readAutoIntake();
+    const state = { ...before };
+    if (typeof enabled === 'boolean') state.enabled = enabled;
+    if (wakeBlocked || enabled === true) state.blocked = null;
+
+    // A polling/queue change cannot change the deadline while a native submission is in flight.
+    if (state.enabled && (intakeBusy || autoIntakeRunning) && enabled === undefined && !elapsedAlarm) return;
+    const queue = await readIntakeQueue();
+    const hasPending = [...queue.values()].some((entry) => entry.status === 'pending');
+    if (result === 'HOST_UPGRADE_REQUIRED') state.blocked = result;
+
+    if (!state.enabled || !hasPending || state.blocked) {
+      state.nextAt = null;
+      state.attempt = 0;
+    } else if (elapsedAlarm) {
+      if (result === 'LIBRARY_BUSY' || result === 'HOST_UNAVAILABLE') {
+        state.attempt = Math.min(state.attempt + 1, INTAKE_AUTO_DELAYS.length - 1);
+      } else if (result !== 'INTAKE_BUSY') state.attempt = 0;
+      // Foreground activity needs a quiet gap, but is not evidence the host is offline.
+      const delay = result === 'INTAKE_BUSY' ? INTAKE_AUTO_DELAYS[0] : INTAKE_AUTO_DELAYS[state.attempt];
+      state.nextAt = Date.now() + delay;
+    } else if (!state.nextAt) {
+      state.nextAt = Date.now() + INTAKE_AUTO_DELAYS[state.attempt];
+    } else if (booting && state.nextAt <= Date.now()) {
+      // onAlarm owns a due deadline when Chrome woke this worker to deliver it.
+      return;
+    } else if (restoreOverdue && state.nextAt <= Date.now() && !(await chrome.alarms.get(INTAKE_AUTO_ALARM))) {
+      // A restart can clear an overdue alarm. Restore just one future attempt.
+      state.nextAt = Date.now() + INTAKE_AUTO_DELAYS[0];
+    }
+    if (Object.keys(state).some((key) => state[key] !== before[key])) await chrome.storage.local.set({ [INTAKE_AUTO_KEY]: state });
+    await setAutoIntakeAlarm(state.nextAt);
+  });
+}
+
+async function intakeAutoStatus(root) {
+  const [queue, auto] = await Promise.all([readIntakeQueue(), readAutoIntake()]);
+  return { ok: true, ...intakeCounts(queue, root), autoEnabled: auto.enabled, nextAt: auto.nextAt,
+    blocked: auto.blocked, autoRunning: autoIntakeRunning };
+}
+
+async function runAutoIntake() {
+  if (autoIntakeRunning) return;
+  autoIntakeRunning = true;
+  let elapsedAlarm = false;
+  let result;
+  try {
+    const state = await autoIntakeMutation.then(readAutoIntake);
+    if (!state.enabled || state.blocked || state.nextAt === null || state.nextAt > Date.now()) return;
+    elapsedAlarm = true;
+    if (intakeBusy || foregroundIntakeActivity()) {
+      result = 'INTAKE_BUSY';
+      return;
+    }
+    const queue = await readIntakeQueue();
+    const waiting = [...queue.values()].filter((entry) => entry.status === 'pending');
+    const root = waiting[0]?.root;
+    const ids = waiting.filter((entry) => matchesIntakeRoot(entry, root)).slice(0, INTAKE_AUTO_SIZE).map(intakeQueueId);
+    if (!ids.length) return;
+    const indices = new Map(ids.map((id, index) => [id, index]));
+    result = (await sendQueuedIntake(ids, indices, false, true)).code;
+  } finally {
+    autoIntakeRunning = false;
+    await syncAutoIntake({ result, elapsedAlarm });
+  }
 }
 
 function intakeStartedAt(record) { return typeof record?.startTime === 'string' && record.startTime.length <= 50 ? record.startTime : null; }
@@ -413,7 +516,7 @@ function nativeIntakeResults(response, count) {
   return ['copied', 'skipped', 'failed'].every((key) => observed[key] === data[key]) ? data.results : null;
 }
 
-async function sendQueuedIntake(candidateIds, indices, allowUnknown = false) {
+async function sendQueuedIntake(candidateIds, indices, allowUnknown = false, alarmDriven = false) {
   if (!candidateIds.length) return { results: [] };
   if (intakeBusy) return { results: [], code: 'INTAKE_BUSY', error: '本機工具正在整理另一批檔案' };
   intakeBusy = true;
@@ -421,6 +524,9 @@ async function sendQueuedIntake(candidateIds, indices, allowUnknown = false) {
   const verified = [];
   const missing = [];
   try {
+    if (!allowUnknown && (await readAutoIntake()).blocked) {
+      return { results, code: 'HOST_UPGRADE_REQUIRED', error: '本機整理工具版本較舊，請更新後再補整理' };
+    }
     const queue = await readIntakeQueue();
     for (const id of candidateIds) {
       const entry = queue.get(id);
@@ -436,18 +542,26 @@ async function sendQueuedIntake(candidateIds, indices, allowUnknown = false) {
     });
     if (!verified.length) return { results };
 
+    if (alarmDriven && foregroundIntakeActivity()) return { results, code: 'INTAKE_BUSY' };
     let hello;
     try { hello = await hostRequest({ cmd: 'ping' }, 8000); } catch (_) { /* No file request has been submitted. */ }
     if (!hello?.ok) return { results, code: 'HOST_UNAVAILABLE', error: '連不上本機整理工具，已保留待整理清單' };
-
-    // Record uncertainty before IPC so worker shutdown cannot leave an in-flight item marked safe for automatic replay.
-    await updateIntakeQueue((current) => {
-      for (const entry of verified) current.set(intakeQueueId(entry), { ...entry, status: 'unknown' });
-    });
-    let response;
-    let notSubmitted = false;
-    try { response = await hostRequest({ cmd: 'browser-intake', root: verified[0].root, files: verified.map((entry) => entry.file) }, 240000); }
-    catch (error) { notSubmitted = error?.notSubmitted === true; }
+    const submit = async () => {
+      if (alarmDriven && !(await readAutoIntake()).enabled) return;
+      if (alarmDriven && foregroundIntakeActivity()) return { deferred: true };
+      // Record uncertainty before IPC so worker shutdown cannot leave an in-flight item marked safe for automatic replay.
+      await updateIntakeQueue((current) => {
+        for (const entry of verified) current.set(intakeQueueId(entry), { ...entry, status: 'unknown' });
+      });
+      const done = hostRequest({ cmd: 'browser-intake', root: verified[0].root, files: verified.map((entry) => entry.file) }, 240000)
+        .then((response) => ({ response }), (error) => ({ notSubmitted: error?.notSubmitted === true }));
+      return { done };
+    };
+    // Serialize the enabled check and dispatch with the switch, then release it while the host works.
+    const dispatched = await (alarmDriven ? withAutoIntakeMutation(submit) : submit());
+    if (!dispatched) return { results, code: 'INTAKE_AUTO_PAUSED' };
+    if (dispatched.deferred) return { results, code: 'INTAKE_BUSY' };
+    const { response, notSubmitted } = await dispatched.done;
 
     const oldHost = /unknown cmd|未知指令/i.test(String(response?.error || ''));
     const libraryBusy = response?.data?.code === 'LIBRARY_BUSY' && response.data?.retryable === true;
@@ -565,6 +679,7 @@ async function organizeBrowserIntake(msg, sender) {
   });
 
   const attempted = msg.enqueueOnly === true ? { results: [] } : await sendQueuedIntake([...indices.keys()], indices);
+  if (msg.enqueueOnly !== true) await syncAutoIntake({ result: attempted.code }).catch(() => {});
   const totals = intakeCounts(await readIntakeQueue(), root);
   const report = intakeReport(files.length, [...rejected, ...attempted.results]);
   const complete = report.results.length === files.length;
@@ -591,6 +706,7 @@ async function retryBrowserIntake(msg) {
       .forEach((entry, index) => indices.set(intakeQueueId(entry), index));
   }
   const attempted = await sendQueuedIntake([...indices.keys()], indices, !pendingOnly);
+  await syncAutoIntake({ result: attempted.code, wakeBlocked: !pendingOnly && attempted.code !== 'INTAKE_BUSY' }).catch(() => {});
   const totals = intakeCounts(await readIntakeQueue(), root);
   const report = intakeReport(indices.size, attempted.results);
   return { ok: !attempted.code && report.failed === 0, ...totals,
@@ -809,12 +925,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return respondLater(() => withIntakeStorageReply(() => organizeBrowserIntake(msg, sender)), sendResponse);
     case 'ACE_BROWSER_INTAKE_STATUS':
     case 'ACE_BROWSER_INTAKE_RETRY':
+    case 'ACE_BROWSER_INTAKE_AUTO_CONFIG':
       if (sender?.id !== chrome.runtime.id || msg.root != null && !intakeRoot(msg.root)) {
         sendResponse({ ok: false, error: '不接受這個待整理請求' });
         return false;
       }
-      return respondLater(() => withIntakeStorageReply(async () => msg.type === 'ACE_BROWSER_INTAKE_RETRY'
-        ? retryBrowserIntake(msg) : { ok: true, ...intakeCounts(await readIntakeQueue(), msg.root) }), sendResponse);
+      return respondLater(() => withIntakeStorageReply(async () => {
+        if (msg.type === 'ACE_BROWSER_INTAKE_RETRY') return retryBrowserIntake(msg);
+        if (msg.type === 'ACE_BROWSER_INTAKE_AUTO_CONFIG') {
+          if (typeof msg.enabled !== 'boolean') return { ok: false, error: '自動補整理設定格式不正確' };
+          await syncAutoIntake({ enabled: msg.enabled });
+        }
+        return intakeAutoStatus(msg.root);
+      }), sendResponse);
     case 'ACE_HOST_DEDUPE_CUSTOM':
       return respondLater(() => hostRequest({ cmd: 'dedupe-custom' }, 130000), sendResponse);
     case 'ACE_HOST_EXTRACT_MP3':
@@ -886,6 +1009,7 @@ chrome.runtime.onInstalled.addListener(() => {
         /* ignore */
     }
     exportAgentQuiet();
+    syncAutoIntake({ wakeBlocked: true, restoreOverdue: true }).catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
@@ -895,11 +1019,15 @@ chrome.runtime.onStartup.addListener(() => {
         /* ignore */
     }
     exportAgentQuiet();
+    syncAutoIntake({ wakeBlocked: true, restoreOverdue: true }).catch(() => {});
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm && alarm.name === 'ace-agent-export') exportAgentQuiet();
+    if (alarm && alarm.name === INTAKE_AUTO_ALARM) return runAutoIntake().catch(() => {});
 });
+
+syncAutoIntake({ booting: true }).catch(() => {});
 
 // 站點輪換登入 Cookie 時立刻重新匯出給 agent（否則 agent 手上的 Cookie 會過期，要等 30 分鐘的 alarm）。
 // 只匯出 session（不重掃下載紀錄）；2 秒 debounce，同一批 Cookie 變動只寫一次。

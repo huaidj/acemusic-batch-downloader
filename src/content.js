@@ -661,6 +661,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       saveSettings();
     });
     behaviorRows.append(el('label', { class: 'chk', title: '把這批已完成的檔案分類到本機曲庫，保留下載原檔' }, [autoOrganizeCb, '下載完自動整理']));
+    const autoIntakeCb = el('input', { type: 'checkbox', 'data-intake-auto': '', checked: true, disabled: true });
+    autoIntakeCb.addEventListener('change', () => setIntakeAutoEnabled(autoIntakeCb.checked));
+    behaviorRows.append(el('label', { class: 'chk', title: '本機工具恢復後，自動補整理可安全重試的檔案。適用所有下載資料夾。' }, [autoIntakeCb, '自動補整理']));
     const autoNewCb = el('input', { type: 'checkbox', 'data-opt': 'autoNew', checked: S.options.autoNew });
     autoNewCb.addEventListener('change', () => {
       S.options.autoNew = autoNewCb.checked;
@@ -880,6 +883,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       intakeRecovery,
       intakeSummary,
       intakeRetry,
+      autoIntakeCb,
       rootInput,
     });
 
@@ -2036,29 +2040,58 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   let intakeRecoveryState = null;
   let intakeRecoveryBusy = '';
   let intakeRecoverySequence = 0;
+  let intakeAutoState = null;
+  let intakeAutoSaving = false;
 
   function intakeCount(value) { return Number.isSafeInteger(value) && value >= 0 ? value : 0; }
 
+  function intakeAutoHint() {
+    if (!intakeAutoState) return '';
+    if (intakeAutoState.running) return '背景正在補整理';
+    if (!intakeAutoState.enabled) return '自動補整理已暫停';
+    if (intakeAutoState.blocked === 'HOST_UPGRADE_REQUIRED') return '更新本機整理工具後再補整理';
+    if (intakeAutoState.nextAt > Date.now()) {
+      const time = new Date(intakeAutoState.nextAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+      return `下次檢查 ${time}`;
+    }
+    return '等待背景檢查';
+  }
+
   function renderIntakeRecovery() {
-    const { intakeRecovery, intakeSummary, intakeRetry } = S.els;
+    const { intakeRecovery, intakeSummary, intakeRetry, autoIntakeCb } = S.els;
     if (!intakeRecovery) return;
+    autoIntakeCb.checked = intakeAutoState?.enabled ?? true;
+    autoIntakeCb.disabled = intakeAutoSaving || !intakeAutoState;
     const status = intakeRecoveryState?.root === S.rootFolder ? intakeRecoveryState : {};
     const { pending = 0, unknown = 0, failed = 0 } = status;
     const retryable = pending + unknown;
+    const autoRunning = !!intakeAutoState?.running;
     intakeRecovery.hidden = !(retryable || failed);
-    intakeRecovery.setAttribute('aria-busy', String(intakeRecoveryBusy === S.rootFolder));
+    intakeRecovery.setAttribute('aria-busy', String(intakeRecoveryBusy === S.rootFolder || retryable > 0 && autoRunning));
     intakeRetry.hidden = !retryable;
-    intakeRetry.disabled = !!intakeRecoveryBusy;
+    intakeRetry.disabled = !!intakeRecoveryBusy || !!intakeAutoState?.running;
     intakeRetry.textContent = intakeRecoveryBusy === S.rootFolder ? '整理中…' : '補整理';
-    const parts = [pending && `待整理 ${pending}`, unknown && `需確認 ${unknown}`, failed && `無法核對 ${failed}`].filter(Boolean);
+    const parts = [pending && `待整理 ${pending}`, (pending > 0 || retryable > 0 && autoRunning) && intakeAutoHint(), unknown && `需確認 ${unknown}`, failed && `無法核對 ${failed}`].filter(Boolean);
     intakeSummary.textContent = parts.length ? `${status.root} · ${parts.join(' · ')}` : '';
-    intakeSummary.title = failed ? '無法核對的檔案留在下載資料夾。' : '這些檔案已下載，可以補整理。';
+    intakeSummary.title = [unknown && '結果不明的檔案請手動按「補整理」核對。', failed && '無法核對的檔案留在下載資料夾。'].filter(Boolean).join('');
+  }
+
+  function readIntakeAutoState(response) {
+    if (typeof response?.autoEnabled !== 'boolean') return false;
+    intakeAutoState = {
+      enabled: response.autoEnabled,
+      nextAt: Number.isSafeInteger(response.nextAt) && response.nextAt > 0 && response.nextAt <= 8.64e15 ? response.nextAt : null,
+      blocked: response.blocked,
+      running: response.autoRunning === true,
+    };
+    return true;
   }
 
   function updateIntakeRecovery(root, response) {
     if (root !== S.rootFolder || !['pending', 'unknown', 'failed'].every((key) => Number.isSafeInteger(response?.[key]) && response[key] >= 0)) return;
     ++intakeRecoverySequence;
     intakeRecoveryState = { root, pending: response.pending, unknown: response.unknown, failed: response.failed };
+    readIntakeAutoState(response);
     renderIntakeRecovery();
   }
 
@@ -2069,6 +2102,26 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       const response = await sendMessage({ type: 'ACE_BROWSER_INTAKE_STATUS', root });
       if (sequence === intakeRecoverySequence && response?.ok) updateIntakeRecovery(root, response);
     } catch (_) { /* Keep the last known state until the queue can be read. */ }
+  }
+
+  async function setIntakeAutoEnabled(enabled) {
+    if (intakeAutoSaving || !intakeAutoState) { renderIntakeRecovery(); return; }
+    const root = S.rootFolder;
+    intakeAutoSaving = true;
+    ++intakeRecoverySequence;
+    renderIntakeRecovery();
+    try {
+      const response = await sendMessage({ type: 'ACE_BROWSER_INTAKE_AUTO_CONFIG', enabled, root });
+      if (!response?.ok || typeof response.autoEnabled !== 'boolean') throw new Error('無法儲存自動補整理設定');
+      if (root === S.rootFolder) updateIntakeRecovery(root, response);
+      else readIntakeAutoState(response);
+    } catch (_) {
+      flash('無法儲存自動補整理設定，請稍後再試。');
+    } finally {
+      intakeAutoSaving = false;
+      renderIntakeRecovery();
+      refreshIntakeRecovery();
+    }
   }
 
   function intakeIssue(response) {
@@ -3980,7 +4033,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     .catch(() => {})
     .finally(startLocalStateSync);
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && Object.hasOwn(changes, 'aceBrowserIntakeQueueV1') && !S.els.panel.hidden) refreshIntakeRecovery();
+    if (area === 'local' && !S.els.panel.hidden && (Object.hasOwn(changes, 'aceBrowserIntakeQueueV1') || Object.hasOwn(changes, 'aceBrowserIntakeAutoV1'))) refreshIntakeRecovery();
   });
   chrome.runtime.onMessage.addListener((message, sender) => {
     if (message?.type === 'ACE_LIBRARY_CHANGED') {

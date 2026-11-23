@@ -11,8 +11,10 @@ const PLAYER = fs.readFileSync(path.join(ROOT, 'player/public/app.js'), 'utf8');
 const ALIAS_HELPERS = PLAYER.slice(PLAYER.indexOf('  function resolveFileAlias('), PLAYER.indexOf('  function applyLibraryFileAliases('));
 
 const INTAKE_QUEUE_KEY = 'aceBrowserIntakeQueueV1';
+const INTAKE_AUTO_KEY = 'aceBrowserIntakeAutoV1';
+const INTAKE_AUTO_ALARM = 'ace-browser-intake-auto';
 
-function harness({ native, local = new Map(), records = new Map() } = {}) {
+function harness({ native, local = new Map(), records = new Map(), clock = { now: 1_800_000 }, alarms = new Map() } = {}) {
   const listeners = {};
   const callbacks = [];
   const timers = new Map();
@@ -28,7 +30,12 @@ function harness({ native, local = new Map(), records = new Map() } = {}) {
       cancel: (id) => cancelled.push(id),
       search: ({ id }, callback) => callback([records.get(id) || { filename: 'F:\\isolated\\unknown.mp3', fileSize: 100 }]),
     },
-    alarms: { onAlarm: event('alarm') }, cookies: { onChanged: event('cookies') },
+    alarms: {
+      onAlarm: event('alarm'),
+      get: async (name) => alarms.get(name),
+      create: async (name, settings) => alarms.set(name, { name, scheduledTime: settings.when ?? clock.now + settings.delayInMinutes * 60_000 }),
+      clear: async (name) => alarms.delete(name),
+    }, cookies: { onChanged: event('cookies') },
     storage: { local: {
       get: async (keys) => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).filter((key) => local.has(key)).map((key) => [key, structuredClone(local.get(key))])),
       set: async (values) => { for (const [key, value] of Object.entries(values)) local.set(key, structuredClone(value)); },
@@ -51,7 +58,8 @@ function harness({ native, local = new Map(), records = new Map() } = {}) {
       remove: async (keys) => { for (const key of keys) session.delete(key); },
     };
   }
-  const context = vm.createContext({ chrome, console, Map, Set, String, Promise, Date, JSON, navigator: { userAgent: 'isolated-test' }, importScripts() {}, setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { fn, delay }); return id; }, clearTimeout(id) { timers.delete(id); } });
+  class TestDate extends Date { static now() { return clock.now; } }
+  const context = vm.createContext({ chrome, console, Map, Set, String, Promise, Date: TestDate, JSON, navigator: { userAgent: 'isolated-test' }, importScripts() {}, setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { fn, delay }); return id; }, clearTimeout(id) { timers.delete(id); } });
   vm.runInContext(SOURCE, context, { filename: 'src/background.js' });
   const start = (filename, url = 'https://example.invalid/shared.jpg') => vm.runInContext('startDownload', context)({ url, filename });
   const determine = (id, url = 'https://example.invalid/shared.jpg') => {
@@ -62,7 +70,16 @@ function harness({ native, local = new Map(), records = new Map() } = {}) {
   const complete = (id, filename) => { records.set(id, { filename: 'F:\\isolated\\' + filename.replaceAll('/', '\\'), fileSize: 100 }); listeners.changed({ id, state: { current: 'complete' } }); };
   const pendingCounts = () => JSON.parse(vm.runInContext('JSON.stringify({ pending: pending.size, names: namedQueue.size, ids: namedById.size, waiters: filenameWaiters.size })', context));
   const message = (msg, sender = { id: chrome.runtime.id }) => new Promise((resolve) => listeners.message(msg, sender, (reply) => resolve(JSON.parse(JSON.stringify(reply)))));
-  return { chrome, callbacks, start, determine, complete, cancelled, pendingCounts, timers, records, message, session, local };
+  const settleAuto = () => vm.runInContext('autoIntakeMutation', context);
+  const deliverAutoAlarm = (alarm) => listeners.alarm(alarm);
+  const fireAutoAlarm = () => {
+    const alarm = alarms.get(INTAKE_AUTO_ALARM);
+    assert(alarm, 'the auto-recovery alarm must exist before it fires');
+    clock.now = Math.max(clock.now, alarm.scheduledTime);
+    alarms.delete(INTAKE_AUTO_ALARM);
+    return listeners.alarm(alarm);
+  };
+  return { chrome, callbacks, start, determine, complete, cancelled, pendingCounts, timers, records, message, session, local, alarms, clock, settleAuto, fireAutoAlarm, deliverAutoAlarm, startup: listeners.startup };
 }
 
 test('同 URL：較早請求啟動失敗，只刪自己的命名 entry，不誤用另一首歌名稱', async () => {
@@ -239,8 +256,10 @@ test('本機工具離線先保留已核對檔案，重啟後補整理且不重�
     assert.equal(msg.files[0].path, input.files[0].path);
     return successfulIntake(msg);
   } });
-  assert.deepEqual(await resumed.message({ type: 'ACE_BROWSER_INTAKE_STATUS', root: '其他目錄' }), { ok: true, pending: 0, unknown: 0, failed: 0 });
-  assert.deepEqual(await resumed.message({ type: 'ACE_BROWSER_INTAKE_STATUS', root: input.root }), { ok: true, pending: 1, unknown: 0, failed: 0 });
+  await resumed.settleAuto();
+  const scheduling = { autoEnabled: true, nextAt: resumed.clock.now + 30_000, blocked: null, autoRunning: false };
+  assert.deepEqual(await resumed.message({ type: 'ACE_BROWSER_INTAKE_STATUS', root: '其他目錄' }), { ok: true, pending: 0, unknown: 0, failed: 0, ...scheduling });
+  assert.deepEqual(await resumed.message({ type: 'ACE_BROWSER_INTAKE_STATUS', root: input.root }), { ok: true, pending: 1, unknown: 0, failed: 0, ...scheduling });
   assert.equal((await resumed.message({ ...input, enqueueOnly: true })).pending, 1);
   const repaired = await resumed.message({ type: 'ACE_BROWSER_INTAKE_RETRY', root: input.root });
   assert.equal(repaired.data.skipped, 1);
@@ -318,6 +337,157 @@ test('重新整理前核對 Chrome 下載紀錄，編號被重用就保留失敗
   assert.deepEqual([retry.pending, retry.unknown, retry.failed], [0, 0, 1]);
   assert.equal(retry.data.results[0].code, 'UNVERIFIED_DOWNLOAD');
   assert.equal(nativeCalls, 0);
+});
+
+const autoStatus = (h) => h.message({ type: 'ACE_BROWSER_INTAKE_STATUS' });
+const setAutoEnabled = (h, enabled) => h.message({ type: 'ACE_BROWSER_INTAKE_AUTO_CONFIG', enabled });
+
+test('自動補整理遇到忙碌退避，新增項目保留原期限，啟動後從安全批次續跑', async () => {
+  let hostBusy = true;
+  const nativeCalls = [];
+  const native = (msg) => {
+    if (msg.cmd === 'ping') return { ok: true };
+    if (msg.cmd !== 'browser-intake') return { ok: false };
+    nativeCalls.push(msg.files.map((file) => file.taskId));
+    return hostBusy ? { ok: true, data: { code: 'LIBRARY_BUSY', retryable: true } } : successfulIntake(msg);
+  };
+  const h = harness({ native });
+  await h.settleAuto();
+  assert.equal(h.alarms.size, 0, 'empty queues require no recurring timer');
+  await h.message({ ...intakeFixture(h, 1), enqueueOnly: true });
+  await h.settleAuto();
+  assert.equal((await autoStatus(h)).nextAt, h.clock.now + 30_000);
+  await h.fireAutoAlarm();
+  const delayed = await autoStatus(h);
+  assert.deepEqual([delayed.pending, delayed.unknown, delayed.nextAt], [1, 0, h.clock.now + 60_000]);
+  assert.equal(h.local.get(INTAKE_AUTO_KEY).attempt, 1, 'pending→unknown→pending storage changes cannot reset retry state');
+  await h.message({ ...intakeFixture(h, 2, '另一個目錄'), enqueueOnly: true });
+  await h.settleAuto();
+  assert.equal((await autoStatus(h)).nextAt, delayed.nextAt, 'new completions cannot reset an existing backoff');
+
+  // Chrome may clear one-shots across application restarts; the waiting entries and backoff remain persisted.
+  hostBusy = false;
+  const resumed = harness({ local: h.local, records: h.records, native, clock: { now: delayed.nextAt + 9000 } });
+  resumed.startup();
+  await resumed.settleAuto();
+  assert.equal((await autoStatus(resumed)).nextAt, resumed.clock.now + 30_000);
+  assert.equal(resumed.local.get(INTAKE_AUTO_KEY).attempt, 1);
+  assert(await resumed.chrome.alarms.get(INTAKE_AUTO_ALARM));
+  await resumed.fireAutoAlarm();
+  assert.equal((await autoStatus(resumed)).pending, 1);
+  await resumed.fireAutoAlarm();
+  assert.deepEqual(nativeCalls, [['task-1'], ['task-1'], ['task-2']]);
+  assert.equal((await autoStatus(resumed)).nextAt, null);
+  assert.equal(resumed.alarms.has(INTAKE_AUTO_ALARM), false);
+  assert.equal(resumed.callbacks.length, 0, 'recovery does not issue downloads');
+});
+
+test('冷啟動 worker 收到到期的一次性 alarm，沒有 alarm 記錄也派送一次', async () => {
+  const original = harness();
+  await original.message({ ...intakeFixture(original, 1), enqueueOnly: true });
+  await original.settleAuto();
+  const alarm = original.alarms.get(INTAKE_AUTO_ALARM);
+  let writes = 0;
+  const cold = harness({ local: original.local, records: original.records, clock: { now: alarm.scheduledTime }, native: (msg) => {
+    if (msg.cmd === 'ping') return { ok: true };
+    writes++;
+    return successfulIntake(msg);
+  } });
+  await cold.settleAuto();
+  assert.equal(cold.alarms.has(INTAKE_AUTO_ALARM), false);
+  assert.equal((await autoStatus(cold)).nextAt, alarm.scheduledTime);
+  await cold.deliverAutoAlarm(alarm);
+  await cold.deliverAutoAlarm(alarm);
+  assert.equal(writes, 1);
+  assert.equal((await autoStatus(cold)).pending, 0);
+});
+
+test('自動補整理每輪至多 12 個，永遠不派送需確認與失敗項目', async () => {
+  const calls = [];
+  const h = harness({ native: (msg) => {
+    if (msg.cmd === 'ping') return { ok: true };
+    calls.push(msg.files.map((file) => file.taskId));
+    if (msg.files[0].taskId === 'task-1') return { ok: false, error: 'reply lost' };
+    if (msg.files[0].taskId === 'task-2') return { ok: true, data: { received: 1, copied: 0, skipped: 0, failed: 1, results: [{ index: 0, status: 'failed' }] } };
+    return successfulIntake(msg);
+  } });
+  assert.equal((await h.message(intakeFixture(h, 1))).unknown, 1);
+  assert.equal((await h.message(intakeFixture(h, 2))).failed, 1);
+  const files = Array.from({ length: 14 }, (_, i) => intakeFixture(h, i + 3).files[0]);
+  await h.message({ type: 'ACE_HOST_BROWSER_INTAKE', root: '曲庫', files, enqueueOnly: true });
+  await h.settleAuto();
+  await h.fireAutoAlarm();
+  await h.fireAutoAlarm();
+  assert.deepEqual(calls.map((group) => group.length), [1, 1, 12, 2]);
+  assert.deepEqual(calls.slice(2).flat(), files.map((file) => file.taskId));
+  const status = await autoStatus(h);
+  assert.deepEqual([status.pending, status.unknown, status.failed, status.nextAt], [0, 1, 1, null]);
+  assert.equal(h.alarms.has(INTAKE_AUTO_ALARM), false);
+});
+
+test('暫停可中止尚未派送的自動補整理，暫停與復原會跨 worker 保留', async () => {
+  let completePing;
+  let pinged;
+  let writes = 0;
+  const ready = new Promise((resolve) => { pinged = resolve; });
+  const h = harness({ native: (msg) => {
+    if (msg.cmd === 'ping') return new Promise((resolve) => { completePing = resolve; pinged(); });
+    writes++;
+    return successfulIntake(msg);
+  } });
+  await h.message({ ...intakeFixture(h, 4), enqueueOnly: true });
+  await h.settleAuto();
+  const run = h.fireAutoAlarm();
+  await ready;
+  assert.equal((await autoStatus(h)).autoRunning, true);
+  assert.equal((await setAutoEnabled(h, false)).autoEnabled, false);
+  completePing({ ok: true });
+  await run;
+  assert.equal(writes, 0);
+  assert.equal((await autoStatus(h)).pending, 1);
+  assert.equal(h.alarms.has(INTAKE_AUTO_ALARM), false);
+  const resumed = harness({ local: h.local, records: h.records, native: (msg) => {
+    if (msg.cmd === 'ping') return { ok: true };
+    writes++;
+    return successfulIntake(msg);
+  } });
+  await resumed.settleAuto();
+  assert.equal((await autoStatus(resumed)).autoEnabled, false);
+  assert.equal(resumed.alarms.size, 0);
+  assert.equal((await setAutoEnabled(resumed, true)).nextAt, resumed.clock.now + 30_000);
+  await resumed.fireAutoAlarm();
+  assert.equal(writes, 1);
+});
+
+test('前景下載延後自動補整理但不增加退避；舊版工具只在明確恢復後追試', async () => {
+  let outdated = true;
+  let nativeCalls = 0;
+  const h = harness({ native: (msg) => {
+    if (msg.cmd === 'ping') return { ok: true };
+    nativeCalls++;
+    return outdated ? { ok: false, error: 'unknown cmd: browser-intake' } : successfulIntake(msg);
+  } });
+  await h.message({ ...intakeFixture(h, 41), enqueueOnly: true });
+  await h.settleAuto();
+  const foreground = h.start('music/current.mp3');
+  h.callbacks[0].callback(70);
+  await h.fireAutoAlarm();
+  assert.equal(nativeCalls, 0);
+  assert.equal(h.local.get(INTAKE_AUTO_KEY).attempt, 0);
+  assert.equal((await autoStatus(h)).nextAt, h.clock.now + 30_000);
+  h.complete(70, 'music/current.mp3');
+  await foreground;
+  await h.fireAutoAlarm();
+  assert.equal((await autoStatus(h)).blocked, 'HOST_UPGRADE_REQUIRED');
+  assert.equal(nativeCalls, 1);
+  await h.message(intakeFixture(h, 42));
+  assert.equal(nativeCalls, 1, 'new automatic batches do not repeatedly ping a known old host');
+  assert.equal(h.alarms.has(INTAKE_AUTO_ALARM), false);
+  outdated = false;
+  const manual = await h.message({ type: 'ACE_BROWSER_INTAKE_RETRY', root: '曲庫' });
+  assert.equal(manual.data.skipped, 2);
+  assert.equal((await autoStatus(h)).blocked, null);
+  assert.equal(nativeCalls, 2);
 });
 
 function shuffleHarness(state, stored = new Map()) {
