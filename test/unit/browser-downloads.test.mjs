@@ -459,6 +459,32 @@ test('暫停可中止尚未派送的自動補整理，暫停與復原會跨 work
   assert.equal(writes, 1);
 });
 
+test('本機工具 ping 期間開始前景下載，仍讓出尚未派送的整理批次', async () => {
+  let releasePing;
+  let pinged;
+  let writes = 0;
+  const ready = new Promise((resolve) => { pinged = resolve; });
+  const h = harness({ native: (msg) => {
+    if (msg.cmd === 'ping') return new Promise((resolve) => { releasePing = resolve; pinged(); });
+    writes++;
+    return successfulIntake(msg);
+  } });
+  await h.message({ ...intakeFixture(h, 4), enqueueOnly: true });
+  await h.settleAuto();
+  const run = h.fireAutoAlarm();
+  await ready;
+  const foreground = h.start('music/current.mp3');
+  h.callbacks[0].callback(83);
+  releasePing({ ok: true });
+  await run;
+  h.complete(83, 'music/current.mp3');
+  await foreground;
+  assert.equal(writes, 0);
+  assert.equal((await autoStatus(h)).pending, 1);
+  assert.equal(h.local.get(INTAKE_AUTO_KEY).attempt, 0);
+  assert.equal((await autoStatus(h)).nextAt, h.clock.now + 30_000);
+});
+
 test('前景下載延後自動補整理但不增加退避；舊版工具只在明確恢復後追試', async () => {
   let outdated = true;
   let nativeCalls = 0;
