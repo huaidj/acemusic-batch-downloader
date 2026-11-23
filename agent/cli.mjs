@@ -21,7 +21,7 @@ async function hubTry(pathname, { method = 'GET', body, timeoutMs = 1200 } = {})
     }
 }
 function usage() {
-    console.log(`ACE Music 批量下載器 CLI  v1.10.3
+    console.log(`ACE Music 批量下載器 CLI  v1.10.4
 
 用法：
   node cli.mjs create capabilities            Create 頁面完整 API 參數契約
@@ -188,7 +188,10 @@ async function main() {
             const browserDownloadDir = process.env.ACE_BROWSER_DOWNLOAD_DIR || localSettings(cfg.stateDir).browserDownloadDir || undefined;
             return printJson(await organizeBrowserIntake({ cfg, files, root, browserDownloadDir }));
         } catch (error) {
-            return printJson({ ok: false, code: error.code || 'BROWSER_INTAKE_FAILED', error: '本機批次整理未完成，下載檔案已保留。', received: 0, copied: 0, skipped: 0, failed: 0 });
+            const busy = error.code === 'LIBRARY_BUSY';
+            return printJson({ ok: false, code: error.code || 'BROWSER_INTAKE_FAILED', retryable: busy,
+                error: busy ? '曲庫正在整理，可稍後按「補整理」。' : '本機批次整理未完成，下載檔案已保留。',
+                received: 0, copied: 0, skipped: 0, failed: 0 });
         }
     }
     if (cmd === 'local-index') {

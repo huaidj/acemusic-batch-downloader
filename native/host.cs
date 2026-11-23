@@ -12,7 +12,7 @@ using System.Web.Script.Serialization;
 
 internal static class Program
 {
-    private const string VERSION = "1.2.2";
+    private const string VERSION = "1.2.3";
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
     private static readonly string DownloadsRoot =
         Path.GetFullPath(Environment.GetEnvironmentVariable("ACE_DOWNLOAD_DIR") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"));

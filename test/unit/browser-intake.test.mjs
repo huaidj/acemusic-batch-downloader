@@ -52,6 +52,19 @@ async function store(folder, relative, bytes) {
 }
 const record = (file, taskId, bytes, kind = 'wav', key = kind) => ({ path: file, taskId, kind, key, size: bytes.length });
 
+test('a busy library leaves this browser batch completely untouched', async (t) => {
+    const fixture = await setup(t);
+    const bytes = wav(42);
+    const source = await store(fixture.browserLibrary, 'take-A/Busy.wav', bytes);
+    const lock = path.join(fixture.cfg.stateDir, 'library-write.lock');
+    const holder = JSON.stringify({ pid: process.pid, token: 'fixture-other-writer' });
+    await fsp.writeFile(lock, holder, { flag: 'wx' });
+    await assert.rejects(organizeBrowserIntake({ ...fixture, files: [record(source, 'take_A', bytes)], leaseWaitMs: 5 }), { code: 'LIBRARY_BUSY' });
+    assert.deepEqual(await fsp.readdir(fixture.library), []);
+    assert.deepEqual(await fsp.readFile(source), bytes);
+    assert.equal(await fsp.readFile(lock, 'utf8'), holder);
+});
+
 test('browser batch copies exact bytes, separates FLAC, retains distinct takes, and preserves identity on retry', async (t) => {
     const fixture = await setup(t);
     const first = wav(11), second = wav(22), flac = flacFixture();

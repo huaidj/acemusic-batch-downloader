@@ -20,6 +20,8 @@ npm run pack             # 產生 store/full 兩種 zip 到 dist/
 
 手動 smoke（建議）：載入未封裝 → 開 acemusic.ai/create/ → 面板載入、抓歌單、下載 1 檔 → 一鍵整理。
 
+本機若還有下載或整理工作在跑，可用 `.\native\install-versioned.ps1 -DryRun` 預覽新位置，再直接執行同一支腳本。新版放在自己的版本目錄，舊版程序與共用曲庫狀態會留給進行中的工作。Chrome 重新載入擴充功能後，新的本機連線會使用新版。
+
 ## 3. GitHub
 
 ```powershell

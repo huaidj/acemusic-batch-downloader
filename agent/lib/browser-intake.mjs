@@ -217,7 +217,7 @@ async function readManifest(file) {
     return value.items;
 }
 
-export async function organizeBrowserIntake({ cfg = config(), files, browserDownloadDir = browserDownloadsBase(cfg), root = 'ai音樂' } = {}) {
+export async function organizeBrowserIntake({ cfg = config(), files, browserDownloadDir = browserDownloadsBase(cfg), root = 'ai音樂', leaseWaitMs = 3_000 } = {}) {
     if (!safeName(root) || root.length > 80 || root === '.' || root === '..') throw error('INTAKE_BAD_ROOT', 'ACE 下載資料夾名稱不正確。');
     if (!Array.isArray(files) || !files.length || files.length > BROWSER_INTAKE_MAX_FILES) throw error('INTAKE_BAD_BATCH', '整理批次檔案數不正確。');
     return withLibraryWriteLease(cfg, async () => {
@@ -274,5 +274,5 @@ export async function organizeBrowserIntake({ cfg = config(), files, browserDown
             return { ok: false, received: files.length, copied, skipped, failed, results, indexError: { ...safeError(cause), message: '已整理的複本已保留，但索引未更新。可再試一次。' } };
         }
         return { ok: failed === 0, received: files.length, copied, skipped, failed, results };
-    }, { maxWaitMs: 30_000 });
+    }, { maxWaitMs: leaseWaitMs });
 }
