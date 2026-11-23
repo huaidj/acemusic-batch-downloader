@@ -656,7 +656,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       S.options.autoOrganize = autoOrganizeCb.checked;
       saveSettings();
     });
-    behaviorRows.append(el('label', { class: 'chk', title: '下載後自動整理：成品MP3／採樣包／MIDI分類' }, [autoOrganizeCb, '下載完自動整理']));
+    behaviorRows.append(el('label', { class: 'chk', title: '把這批已完成的檔案分類到本機曲庫，保留下載原檔' }, [autoOrganizeCb, '下載完自動整理']));
     const autoNewCb = el('input', { type: 'checkbox', 'data-opt': 'autoNew', checked: S.options.autoNew });
     autoNewCb.addEventListener('change', () => {
       S.options.autoNew = autoNewCb.checked;
@@ -1970,25 +1970,21 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     }, 2500);
   }
 
-  async function runTidy({ silent = false } = {}) {
+  async function runTidy() {
     if (!S.host.ok) {
-      if (!silent) flash('需要本機整理工具：請重跑 native\\install-host.ps1');
+      flash('需要本機整理工具：請重跑 native\\install-host.ps1');
       return;
     }
-    if (S.running && !silent) return flash('下載中，等完成後再整理');
+    if (S.running) return flash('下載中，等完成後再整理');
     try {
       const res = await sendMessage({ type: 'ACE_HOST_TIDY' });
       if (!res || !res.ok) {
-        if (!silent) flash('啟動整理失敗：' + ((res && res.error) || '本機工具沒有回應'));
+        flash('啟動整理失敗：' + ((res && res.error) || '本機工具沒有回應'));
         return;
       }
       const btn = S.els.tidyBtn;
       if (btn) btn.classList.add('on');
-      if (silent) {
-        if (S.els.footHint) S.els.footHint.textContent = '已下載完成，背景自動整理中（成品MP3／成品WAV 整理輸出／採樣包／分類／音頻屬性／收藏夾／指紋清除／已點讚）…';
-      } else {
-        flash('已開始一鍵整理（背景執行）：舊檔 → 成品MP3 → 成品WAV（複製整理輸出） → 採樣包 → 分類 → 音頻屬性分類 → 收藏夾 → 指紋清除 → 已點讚（AI 命名）');
-      }
+      flash('已開始一鍵整理（背景執行）：舊檔 → 成品MP3 → 成品WAV（複製整理輸出） → 採樣包 → 分類 → 音頻屬性分類 → 收藏夾 → 指紋清除 → 已點讚（AI 命名）');
       startStatusPoll({
         name: 'tidy-status',
         button: btn,
@@ -2016,8 +2012,60 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
         },
       });
     } catch (err) {
-      if (!silent) flash('啟動整理失敗：' + ((err && err.message) || err));
+      flash('啟動整理失敗：' + ((err && err.message) || err));
     }
+  }
+
+  const AUTO_INTAKE_GROUP = 40;
+  let autoIntakeSequence = 0;
+  async function organizeCompletedBatch(files, root, unknownCount) {
+    const tick = ++autoIntakeSequence;
+    const show = (message) => {
+      if (tick === autoIntakeSequence && !S.running && S.els.footHint) S.els.footHint.textContent = message;
+    };
+    if (!files.length) {
+      show('本批已下載，但瀏覽器沒有回報檔案位置，無法自動整理。');
+      return;
+    }
+    if (!S.host.ok) {
+      show('下載完成。連不上本機整理工具，檔案留在下載資料夾。');
+      return;
+    }
+    show(`正在整理這批 ${files.length} 個已下載檔案…`);
+    const counts = { copied: 0, skipped: 0, failed: 0 };
+    const formats = new Map();
+    let processed = 0;
+    let errorMessage = '';
+    try {
+      while (processed < files.length) {
+        const group = files.slice(processed, processed + AUTO_INTAKE_GROUP);
+        const response = await sendMessage({ type: 'ACE_HOST_BROWSER_INTAKE', root, files: group });
+        const report = response?.data;
+        if (!report || report.received !== group.length) {
+          errorMessage = response?.error || '整理結果未確認，下載檔案仍在原處';
+          break;
+        }
+        for (const key of Object.keys(counts)) counts[key] += Number(report[key]) || 0;
+        for (const item of report.results || []) {
+          if (item.status !== 'copied') continue;
+          const kind = item.format === 'flac' && item.kind === 'wav' ? 'FLAC' : ({ wav: 'WAV', mp3: 'MP3', stems: '分軌', cover: '封面', midi: 'MIDI', musicxml: 'MusicXML' })[item.kind];
+          if (kind) formats.set(kind, (formats.get(kind) || 0) + 1);
+        }
+        processed += group.length;
+      }
+    } catch (error) {
+      errorMessage = error?.message || '整理結果未確認，下載檔案仍在原處';
+    }
+    const parts = [`已整理 ${counts.copied} 個到本機曲庫`];
+    if (formats.size) parts.push([...formats.entries()].map(([kind, count]) => `${kind} ${count}`).join('、'));
+    if (counts.skipped) parts.push(`已存在 ${counts.skipped}`);
+    if (counts.failed) parts.push(`未通過核對 ${counts.failed}`);
+    if (unknownCount) parts.push(`缺少下載位置 ${unknownCount}`);
+    if (processed < files.length) parts.push(`結果未確認 ${files.length - processed}`);
+    if (errorMessage) parts.push(errorMessage);
+    show(parts.join(' · '));
+    DL.record('browser_intake', { phase: 'done', counts: { done: counts.copied, skipped: counts.skipped, failed: counts.failed + unknownCount + files.length - processed, total: files.length + unknownCount } });
+    if (counts.copied || counts.skipped) await refreshDownloadIndex(true).catch(() => {});
   }
 
   // 重新命名這批：背景跑 CLI named-copy，只回一句摘要；細節進「日誌摘要」。
@@ -3391,6 +3439,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   }
 
   async function startOwnedJob(songs, jobOpts, lease) {
+    if (jobOpts.auto) {
+      songs = songs.filter((song) => song.meta?.rating !== 'bad');
+      if (!songs.length) return;
+    }
     const types = jobOpts.types || FILE_TYPES.filter((type) => S.options[type]);
     DL.record('job_start', { kind: types.join(','), counts: { songs: songs.length } });
     S.jobAuto = !!jobOpts.auto;
@@ -3411,11 +3463,12 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     S.stopReason = '';
     await Promise.all([loadDownloadState(), ensureSiteModels()]);
     if (!S.options.force || jobOpts.autoStems) await refreshDownloadIndex(true).catch(() => {});
+    const downloadRoot = S.rootFolder;
     const plan = P.buildDownloadPlan({
       songs,
       options: {
         types,
-        root: S.rootFolder,
+        root: downloadRoot,
         typeFolders: S.options.typeFolders,
         force: jobOpts.autoStems ? false : S.options.force,
         origin: location.origin,
@@ -3516,6 +3569,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     let failed = 0;
     let bytes = 0;
     const activeNames = new Set();
+    const completedFiles = [];
 
     const countActivePrep = () => apiEntries.filter((entry) => entry.preparing && !entry.prepDone).length;
 
@@ -3673,9 +3727,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
           if (result.mismatch && !job.preserveFiles && S.options.autoFix && S.host.ok && S.host.downloadsRoot && result.actualPath) {
             try {
               const target = S.host.downloadsRoot.replace(/[\\/]+$/, '') + '\\' + file.path.split('/').join('\\');
-              const fix = await sendMessage({ type: 'ACE_HOST_MOVE', moves: [{ from: result.actualPath, to: target }] });
+              const fix = await sendMessage({ type: 'ACE_HOST_MOVE', downloadId: result.downloadId, moves: [{ from: result.actualPath, to: target }] });
               if (fix && fix.ok && (fix.movedCount > 0 || fix.dedupedCount > 0)) {
-                result.absolute = fix.movedCount > 0 && fix.moved && fix.moved[0] ? fix.moved[0].to : target;
+                result.absolute = fix.moved?.[0]?.to || fix.deduped?.[0]?.to || target;
                 S.progress.fixedNames = (S.progress.fixedNames || 0) + 1;
               }
             } catch (_) {
@@ -3683,6 +3737,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
             }
           }
           S.history = P.mergeHistory(S.history, task.task_id, task.folder, file, result.absolute);
+          if (result.absolute && Number.isSafeInteger(result.downloadId)) {
+            completedFiles.push({ downloadId: result.downloadId, path: result.absolute, taskId: task.task_id, kind: file.kind, key: file.key });
+          }
           noteOwnDownload(task.task_id, file);
           S.progress.done = done;
           saveHistorySoon();
@@ -3755,13 +3812,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       else if (rateLimited) flash(`完成 ${done} 個；MIDI／MusicXML 因站點限流略過 ${rateLimited} 個，稍後再按一次下載即可補齊（已下載的會自動跳過）`);
       else flash(`完成：下載 ${done} 個${skipped ? `，跳過 ${skipped} 個已存在` : ''}（${secs} 秒）`);
       if (bytes > 0) {
-        S.els.footHint.textContent = `本次下載約 ${(bytes / 1048576).toFixed(1)} MB、耗時 ${secs} 秒。檔案在「下載」資料夾的「${S.rootFolder}」內。`;
+        S.els.footHint.textContent = `本次下載約 ${(bytes / 1048576).toFixed(1)} MB、耗時 ${secs} 秒。檔案在「下載」資料夾的「${downloadRoot}」內。`;
       }
-      // 下載完成後自動整理（成品MP3／採樣包／檔案分類／音頻屬性分類），並顯示背景進度條
-      if (S.options.autoOrganize && S.host.ok && !S.cancelled) {
-        setTimeout(() => {
-          runTidy({ silent: true }).catch(() => {});
-        }, 1200);
+      // 整理已下載的這批檔案。手動「一鍵整理」仍處理整個曲庫。
+      if (S.options.autoOrganize && !S.cancelled && done > 0) {
+        organizeCompletedBatch(completedFiles, downloadRoot, done - completedFiles.length).catch(() => {});
       }
       // 完成後安靜刷新一次歌單（新的分軌／MIDI 狀態可能已經好了），並更新每首歌的下載狀態
       setTimeout(() => {

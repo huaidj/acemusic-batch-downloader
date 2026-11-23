@@ -10,6 +10,7 @@ import { fileIdFromStat, physicalFileKey, legacyPathFileId } from './file-id.mjs
 import { DEFAULT_FAVORITES_FOLDER } from './favorites.mjs';
 import { OUTPUT_FOLDER } from './wav-names.mjs';
 import { isCopyFolderName } from './copy-folders.mjs';
+import { BROWSER_INTAKE_MANIFEST, BROWSER_INTAKE_SCHEMA, browserDownloadsBase, browserIntakeDestination, validBrowserIntakeReference } from './browser-intake.mjs';
 
 const { P } = loadShared();
 const AUDIO = new Set(['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac', 'aif', 'aiff', 'aifc']);
@@ -22,6 +23,24 @@ const within = (root, file) => { const rel = path.relative(root, file); return r
 
 function readJson(file, fallback) {
     try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+}
+
+function browserLibraryAlias(cfg, root, libraryRoot) {
+    const alias = path.resolve(browserDownloadsBase(cfg), root);
+    try {
+        if (lower(alias) === lower(libraryRoot) || !fs.lstatSync(alias).isSymbolicLink()) return null;
+        return lower(fs.realpathSync(alias)) === lower(fs.realpathSync(libraryRoot)) ? alias : null;
+    } catch { return null; }
+}
+
+function intakeRecords(libraryRoot) {
+    const file = path.join(libraryRoot, BROWSER_INTAKE_MANIFEST);
+    try {
+        const stat = fs.lstatSync(file);
+        if (!stat.isFile() || stat.isSymbolicLink()) return [];
+    } catch { return []; }
+    const document = readJson(file, null);
+    return document?.schema === BROWSER_INTAKE_SCHEMA && Array.isArray(document.items) ? document.items : [];
 }
 
 function sourceKey(raw, baseUrl) {
@@ -208,7 +227,10 @@ export async function buildLocalDownloadIndex({ cfg = config(), root = 'ai音樂
     const refs = new Map(), pathOwners = new Map(), pathClaims = new Map(), pending = [];
     const addRef = (raw, ref) => { const key = sourceKey(raw, cfg.baseUrl); if (!key) return; if (!refs.has(key)) refs.set(key, []); if (!refs.get(key).some((item) => item.taskId === ref.taskId && item.key === ref.key)) refs.get(key).push(ref); };
     const ownedPath = (taskId, absolute) => { const key = lower(absolute); if (!pathOwners.has(key)) pathOwners.set(key, new Set()); pathOwners.get(key).add(taskId); };
-    const absoluteOf = (value) => path.isAbsolute(value) ? path.resolve(value) : path.resolve(downloadRoot, String(value).replace(/[\\/]/g, path.sep));
+    const browserAlias = rootSafe ? browserLibraryAlias(cfg, root, libraryRoot) : null;
+    const canonicalPath = (filename) => browserAlias && typeof filename === 'string' && within(browserAlias, filename)
+        ? path.join(libraryRoot, path.relative(browserAlias, filename)) : filename;
+    const absoluteOf = (value) => canonicalPath(path.isAbsolute(value) ? path.resolve(value) : path.resolve(downloadRoot, String(value).replace(/[\\/]/g, path.sep)));
     for (const [taskId, song] of songMap) {
         const ext = String(song.local_audio || '').split(/[?#]/)[0].match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase();
         const kind = ext === 'wav' ? 'wav' : ext && ext !== 'mp3' ? 'audio' : 'mp3';
@@ -255,7 +277,7 @@ export async function buildLocalDownloadIndex({ cfg = config(), root = 'ai音樂
             const kind = key.startsWith('stem:') ? 'stems' : key;
             if (!['mp3', 'wav', 'midi', 'musicxml', 'cover', 'stems'].includes(kind)) continue;
             const absolute = record && (record.absolute || (record.path && absoluteOf(record.path)));
-            if (absolute) queue({ taskId, key, kind }, absolute, { source, expectedBytes: record.bytes || record.size || null });
+            if (absolute) queue({ taskId, key, kind }, canonicalPath(absolute), { source, expectedBytes: record.bytes || record.size || null });
         }
     };
     queueTaskHistory(state.history, 'agent_history');
@@ -387,6 +409,34 @@ export async function buildLocalDownloadIndex({ cfg = config(), root = 'ai音樂
             proofChanges.push({ task_id: entry.task_id, kind: entry.kind, sha256: entry.sha256, previousAbsolute: entry.absolute, absolute: file.absolutePath, bytes: file.bytes, mtimeNs: file.mtimeNs, ctimeNs: file.ctimeNs });
         }
     }
+    const intakeFingerprint = [];
+    for (const entry of rootSafe ? intakeRecords(libraryRoot) : []) {
+        if (!entry || !validBrowserIntakeReference(entry) || !Object.hasOwn(byTask, entry.taskId) || !/^[a-f\d]{64}$/.test(entry.sha256 || '') || !Number.isSafeInteger(entry.bytes) || entry.bytes <= 0) continue;
+        const pieces = typeof entry.relativePath === 'string' ? entry.relativePath.split('/') : [];
+        if (pieces.length !== (entry.kind === 'stems' ? 3 : 2) || !pieces.every(legalComponent) || pieces[0] !== browserIntakeDestination(entry)) continue;
+        const target = path.join(libraryRoot, ...pieces);
+        if (!within(libraryRoot, target) || path.extname(target).slice(1).toLowerCase() !== entry.format) continue;
+        intakeFingerprint.push([entry.taskId, entry.key, entry.relativePath, entry.bytes, entry.sha256, entry.mtimeNs, entry.ctimeNs]);
+        const resolved = resolveRecordedPath(target, state, libraryRoot, byPath);
+        if (!resolved.file) { addProblem(entry.taskId, 'BROWSER_INTAKE_PATH_MISSING', { kind: entry.kind }); continue; }
+        const file = resolved.file;
+        const container = ['aif', 'aifc'].includes(entry.format) ? 'aiff' : entry.format;
+        if (file.extension !== entry.format || file.format !== container || file.validity === 'damaged' || file.bytes !== entry.bytes) {
+            addProblem(entry.taskId, 'BROWSER_INTAKE_FILE_CHANGED', { kind: entry.kind, fileId: file.id });
+            continue;
+        }
+        // Stable file timestamps avoid rehashing imports during routine scans. Verify changed or moved files.
+        if (lower(file.absolutePath) !== lower(target) || file.mtimeNs !== entry.mtimeNs || file.ctimeNs !== entry.ctimeNs) {
+            const current = await relocationHash(file).catch(() => null);
+            if (current !== entry.sha256) {
+                addProblem(entry.taskId, 'BROWSER_INTAKE_FILE_CHANGED', { kind: entry.kind, fileId: file.id });
+                continue;
+            }
+        }
+        const kind = entry.kind === 'wav' && entry.format === 'flac' ? 'audio' : entry.kind;
+        const key = kind === 'audio' ? 'audio' : entry.key;
+        attach({ taskId: entry.taskId, key, kind }, file, 'recorded', { source: 'browser_intake', expectedBytes: entry.bytes, sha256: entry.sha256, moveChain: resolved.chain });
+    }
     for (const file of physicalFiles) {
         const full = file.associations.filter((item) => ['mp3', 'wav', 'audio'].includes(item.kind));
         if (new Set(full.map((item) => item.taskId)).size > 1) for (const item of full) {
@@ -484,7 +534,7 @@ export async function buildLocalDownloadIndex({ cfg = config(), root = 'ai音樂
         proof: (proofs.files || []).map((entry) => [entry.task_id, entry.absolute, entry.sha256]),
         chromeRecords, agentHistory: historyFingerprint(state.history), browserOwnHistory: historyFingerprint(ownBrowserState.history),
         removedPaths: canonical(state.removedPaths || {}), fileIdAliases: canonical(fileIdAliases), unavailable: canonical(P.mergeUnavailable(state.unavailable, pageUnavailable.unavailable)),
-        classificationManifests: classificationFingerprint.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+        classificationManifests: classificationFingerprint.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))), browserIntake: intakeFingerprint,
     })).slice(0, 24);
     const serializableFiles = physicalFiles.map(({ associations, ...file }) => ({ ...file, associations: associations.map(({ physical, ...item }) => item) }));
     const output = { savedAt, revision, byTask, summary: { songs: songMap.size, physicalFiles: physicalFiles.length, audioFiles: physicalFiles.filter((file) => file.isAudio).length, mp3: Object.values(byTask).filter((row) => row.downloaded.mp3).length, wav: Object.values(byTask).filter((row) => row.downloaded.wav).length, damaged: physicalFiles.filter((file) => file.validity === 'damaged').length, uncertain: Object.values(byTask).filter((row) => row.files.some((file) => file.confidence === 'uncertain')).length, proofPathRepairsAvailable: proofChanges.length, metadataRepair }, problems, physicalFiles: serializableFiles, fileIdAliases, root: libraryRoot };
@@ -499,7 +549,7 @@ export async function buildAudioLibrary(options = {}) {
         const owners = [...new Set(file.associations.filter((item) => ['mp3', 'wav', 'audio', 'stems'].includes(item.kind)).map((item) => item.taskId))];
         const song = owners.length === 1 ? index._songs.find((song) => song.task_id === owners[0]) : null;
         const stem = file.associations.some((item) => item.kind === 'stems') || /(?:^|\/)(?:Stems|採樣包(?:WAV)?|分軌)(?:\/|$)/i.test(file.path);
-        const full = file.associations.some((item) => ['mp3', 'wav', 'audio'].includes(item.kind)) || /^(?:成品MP3|成品WAV|俱樂部版)\//.test(file.path) || /(?:^|\/)完整歌曲\//.test(file.path);
+        const full = file.associations.some((item) => ['mp3', 'wav', 'audio'].includes(item.kind)) || /^(?:成品MP3|成品WAV|成品FLAC|俱樂部版)\//.test(file.path) || /(?:^|\/)完整歌曲\//.test(file.path);
         return { id: file.id, name: file.name, title: song?.meta?.title || path.basename(file.name, path.extname(file.name)), format: file.format, bytes: file.bytes, relativePath: file.path, folder: slash(path.dirname(file.path)), duration: file.duration || (owners.length === 1 && !stem && (song?.result?.duration_sec || song?.result?.duration)) || null, validity: file.validity, kind: stem ? 'stem' : full ? 'full' : 'other', ...(owners.length === 1 ? { songId: owners[0] } : {}) };
     });
     const publicById = new Map(files.map((file) => [file.id, file]));

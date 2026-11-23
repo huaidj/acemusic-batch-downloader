@@ -10,11 +10,12 @@ const SOURCE = fs.readFileSync(path.join(ROOT, 'src/background.js'), 'utf8');
 const PLAYER = fs.readFileSync(path.join(ROOT, 'player/public/app.js'), 'utf8');
 const ALIAS_HELPERS = PLAYER.slice(PLAYER.indexOf('  function resolveFileAlias('), PLAYER.indexOf('  function applyLibraryFileAliases('));
 
-function harness() {
+function harness({ native } = {}) {
   const listeners = {};
   const callbacks = [];
   const timers = new Map();
   const records = new Map();
+  const session = new Map();
   const cancelled = [];
   let timerId = 0;
   const event = (key) => ({ addListener: (fn) => { listeners[key] = fn; } });
@@ -30,6 +31,18 @@ function harness() {
     storage: { local: { get: async () => ({}), set: async () => {} } },
     action: {}, tabs: { query: (_args, callback) => callback([]) },
   };
+  if (native) {
+    chrome.runtime.connectNative = () => ({
+      onMessage: event('nativeMessage'),
+      onDisconnect: event('nativeDisconnect'),
+      postMessage: (msg) => listeners.nativeMessage({ reqId: msg.reqId, ...native(JSON.parse(JSON.stringify(msg))) }),
+    });
+    chrome.storage.session = {
+      get: async (keys) => Object.fromEntries(keys.filter((key) => session.has(key)).map((key) => [key, session.get(key)])),
+      set: async (values) => { for (const [key, value] of Object.entries(values)) session.set(key, value); },
+      remove: async (keys) => { for (const key of keys) session.delete(key); },
+    };
+  }
   const context = vm.createContext({ chrome, console, Map, Set, String, Promise, Date, JSON, navigator: { userAgent: 'isolated-test' }, importScripts() {}, setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { fn, delay }); return id; }, clearTimeout(id) { timers.delete(id); } });
   vm.runInContext(SOURCE, context, { filename: 'src/background.js' });
   const start = (filename, url = 'https://example.invalid/shared.jpg') => vm.runInContext('startDownload', context)({ url, filename });
@@ -40,7 +53,8 @@ function harness() {
   };
   const complete = (id, filename) => { records.set(id, { filename: 'F:\\isolated\\' + filename.replaceAll('/', '\\'), fileSize: 100 }); listeners.changed({ id, state: { current: 'complete' } }); };
   const pendingCounts = () => JSON.parse(vm.runInContext('JSON.stringify({ pending: pending.size, names: namedQueue.size, ids: namedById.size, waiters: filenameWaiters.size })', context));
-  return { chrome, callbacks, start, determine, complete, cancelled, pendingCounts, timers };
+  const message = (msg, sender = { id: chrome.runtime.id }) => new Promise((resolve) => listeners.message(msg, sender, (reply) => resolve(JSON.parse(JSON.stringify(reply)))));
+  return { chrome, callbacks, start, determine, complete, cancelled, pendingCounts, timers, records, message, session };
 }
 
 test('同 URL：較早請求啟動失敗，只刪自己的命名 entry，不誤用另一首歌名稱', async () => {
@@ -120,6 +134,63 @@ test('合法A..B檔名可下載；絕對路徑、反斜線與真正 traversal se
     assert.match(result.error, /檔名不合法/);
   }
   assert.equal(h.callbacks.length, 1);
+});
+
+test('瀏覽器整理僅派送本擴充功能已完成、路徑一致的下載，並逐項回報結果', async () => {
+  const calls = [];
+  const h = harness({ native: (msg) => {
+    calls.push(msg);
+    return { ok: true, exitCode: 1, data: { received: 2, copied: 1, skipped: 0, failed: 1,
+      results: [{ index: 0, status: 'copied', kind: 'wav', format: 'flac' }, { index: 1, status: 'failed', code: 'SIZE_CHANGED' }] } };
+  } });
+  const own = h.chrome.runtime.id;
+  const filename = (id, ext = 'wav') => `C:\\fixture\\曲庫\\Take ${id}.${ext}`;
+  const record = (id, extra = {}) => h.records.set(id, { id, state: 'complete', fileSize: id * 100, filename: filename(id), exists: true, byExtensionId: own, ...extra });
+  record(11, { filename: filename(11, 'flac') });
+  record(12, { state: 'in_progress' });
+  record(13, { byExtensionId: 'another-extension' });
+  record(14);
+  record(15);
+  const file = (downloadId, filePath = filename(downloadId)) => ({ downloadId, path: filePath, taskId: `task-${downloadId}`, kind: 'wav', key: 'wav', size: 999 });
+  const input = { type: 'ACE_HOST_BROWSER_INTAKE', root: '曲庫', files: [file(11, filename(11, 'flac')), file(12), file(13), file(14, filename(15)), file(15), file(11, filename(11, 'flac'))] };
+  assert.equal((await h.message(input, { id: 'another-extension' })).ok, false);
+  assert.equal((await h.message({ ...input, root: '..' })).ok, false);
+  assert.deepEqual(calls, []);
+  const response = await h.message(input);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, 'browser-intake');
+  assert.equal(calls[0].root, '曲庫');
+  assert.deepEqual(calls[0].files, [
+    { path: filename(11, 'flac'), taskId: 'task-11', kind: 'wav', key: 'wav', size: 1100 },
+    { path: filename(15), taskId: 'task-15', kind: 'wav', key: 'wav', size: 1500 },
+  ]);
+  assert.equal(response.ok, false);
+  const { results, ...counts } = response.data;
+  assert.deepEqual(counts, { received: 6, copied: 1, failed: 4, skipped: 1 });
+  assert.equal(results.find((item) => item.index === 0).format, 'flac');
+  assert.equal(results.find((item) => item.index === 4).code, 'SIZE_CHANGED');
+  assert.equal(results.find((item) => item.index === 5).status, 'skipped');
+});
+
+test('自動修正檔名後使用本機工具回報的真實路徑，舊版整理工具提示升級', async () => {
+  const from = 'C:\\fixture\\曲庫\\舊.wav';
+  const to = 'C:\\fixture\\曲庫\\新 (2).wav';
+  const calls = [];
+  let supported = false;
+  const h = harness({ native: (msg) => {
+    calls.push(msg);
+    if (msg.cmd === 'move') return { ok: true, movedCount: 1, moved: [{ from, to }] };
+    if (!supported) return { ok: false, error: 'unknown cmd: browser-intake' };
+    return { ok: true, data: { received: 1, copied: 1, skipped: 0, failed: 0, results: [{ index: 0, status: 'copied' }] } };
+  } });
+  h.records.set(1, { id: 1, filename: from, fileSize: 64, state: 'complete', byExtensionId: h.chrome.runtime.id, exists: false });
+  await h.message({ type: 'ACE_HOST_MOVE', downloadId: 1, moves: [{ from, to: 'C:\\fixture\\曲庫\\新.wav' }] });
+  const input = { type: 'ACE_HOST_BROWSER_INTAKE', root: '曲庫', files: [{ downloadId: 1, path: to, taskId: 'track-1', kind: 'wav', key: 'wav' }] };
+  assert.equal((await h.message(input)).code, 'HOST_UPGRADE_REQUIRED');
+  supported = true;
+  assert.equal((await h.message(input)).data.copied, 1);
+  assert.equal(calls[2].files[0].path, to);
+  assert.equal(h.session.size, 0);
 });
 
 function shuffleHarness(state, stored = new Map()) {

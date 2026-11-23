@@ -12,7 +12,7 @@ using System.Web.Script.Serialization;
 
 internal static class Program
 {
-    private const string VERSION = "1.2.1";
+    private const string VERSION = "1.2.2";
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
     private static readonly string DownloadsRoot =
         Path.GetFullPath(Environment.GetEnvironmentVariable("ACE_DOWNLOAD_DIR") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"));
@@ -93,6 +93,7 @@ internal static class Program
                 case "player-start": return RunPlayer(request);
                 case "organize": return RunOrganize(request);
                 case "tidy": return RunCli("tidy-all --background --json", 30000, "一鍵整理");
+                case "browser-intake": return RunBrowserIntake(request);
                 case "dedupe-custom": return RunCli("dedupe-content --commit --include-custom --json", 120000, "清理自訂重複");
                 case "extract-mp3": return RunCli("extract-mp3 --background --json", 30000, "成品 MP3");
                 case "watch": return RunCli("watch --background --json", 30000, "背景整理");
@@ -560,7 +561,21 @@ internal static class Program
     }
 
     // 執行 CLI（可帶參數、指定逾時）；目前的用途都是 --background，會立刻回傳 job 資訊
-    private static Dictionary<string, object> RunCli(string arguments, int timeoutMs, string label)
+    private static Dictionary<string, object> RunBrowserIntake(Dictionary<string, object> request)
+    {
+        object files;
+        if (!request.TryGetValue("files", out files) || !(files is System.Collections.IList)) return Error("無法讀取本批檔案清單");
+        var list = (System.Collections.IList)files;
+        if (list.Count == 0 || list.Count > 200) return Error("每批必須包含 1 至 200 個檔案");
+        var payload = new Dictionary<string, object> { { "files", list } };
+        object root;
+        if (request.TryGetValue("root", out root)) payload["root"] = root;
+        string input = Json.Serialize(payload);
+        if (Encoding.UTF8.GetByteCount(input) > 512 * 1024) return Error("單次整理清單超過上限");
+        return RunCli("browser-intake --json", 180000, "本批下載整理", input);
+    }
+
+    private static Dictionary<string, object> RunCli(string arguments, int timeoutMs, string label, string input = null)
     {
         string node = FindNode();
         if (node == null) return Error("找不到 node.exe，CLI 需要 Node.js");
@@ -570,6 +585,7 @@ internal static class Program
         psi.UseShellExecute = false;
         psi.RedirectStandardOutput = true;
         psi.RedirectStandardError = true;
+        psi.RedirectStandardInput = input != null;
         psi.CreateNoWindow = true;
         psi.WorkingDirectory = StateDir;
         psi.StandardOutputEncoding = new UTF8Encoding(false);
@@ -581,6 +597,12 @@ internal static class Program
             {
                 var stdoutTask = proc.StandardOutput.ReadToEndAsync();
                 var stderrTask = proc.StandardError.ReadToEndAsync();
+                if (input != null)
+                {
+                    byte[] bytes = new UTF8Encoding(false).GetBytes(input);
+                    proc.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+                    proc.StandardInput.Close();
+                }
                 if (!proc.WaitForExit(CommandTimeout(timeoutMs)))
                 {
                     return SubmissionUnknown(label, proc.Id);

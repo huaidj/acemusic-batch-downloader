@@ -1,4 +1,4 @@
-﻿param([switch]$DryRun, [string]$BackupDirectory = '')
+﻿param([switch]$DryRun, [string]$BackupDirectory = '', [switch]$SkipHub)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $projectRoot = Split-Path -Parent $here
@@ -10,7 +10,7 @@ if (-not $BackupDirectory) {
     $BackupDirectory = Join-Path $backupBase ('ACE-Downloader-' + [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff'))
 }
 $backupRoot = [IO.Path]::GetFullPath($BackupDirectory)
-if ($DryRun) { [ordered]@{version=$version;installDirectory=$installDir;backupDirectory=$backupRoot;preserveRuntimeData=$true;stopActiveProcesses=$false} | ConvertTo-Json; return }
+if ($DryRun) { [ordered]@{version=$version;installDirectory=$installDir;backupDirectory=$backupRoot;preserveRuntimeData=$true;stopActiveProcesses=$false;skipHub=[bool]$SkipHub} | ConvertTo-Json; return }
 if (-not (Test-Path -LiteralPath ([IO.Path]::GetPathRoot($backupRoot)))) { throw 'Backup drive is not available; nothing was changed.' }
 if (Test-Path -LiteralPath $backupRoot) { throw 'Backup directory exists; it has been preserved.' }
 
@@ -47,7 +47,7 @@ foreach ($part in @('agent','src','player','design','manifest.json','host-manife
     }
 }
 [ordered]@{purpose='Rollback of downloader code and host registration';source=$installDir;sourceVersion=$sourceVersion;targetVersion=$version;owner='local Codex deployment';createdAt=[DateTime]::UtcNow.ToString('o');retention='Keep until the user accepts this version; never auto-delete';files=$records} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $backupRoot '_backup.json') -Encoding UTF8
-if ($hub) {
+if ($hub -and -not $SkipHub) {
     Invoke-RestMethod -Uri 'http://127.0.0.1:8788/shutdown' -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 3 | Out-Null
     for ($attempt=0; $attempt -lt 30; $attempt++) { try { Invoke-RestMethod -Uri 'http://127.0.0.1:8788/health' -TimeoutSec 1 | Out-Null; Start-Sleep -Milliseconds 100 } catch { break } }
     if ($attempt -eq 30) { throw 'Hub has not shut down yet. Existing code and processes were preserved; retry after it exits.' }
@@ -72,16 +72,17 @@ foreach ($base in @('HKCU:\Software\Google\Chrome\NativeMessagingHosts','HKCU:\S
     New-Item -Path $key -Force | Out-Null
     Set-ItemProperty -Path $key -Name '(default)' -Value $manifestPath
 }
-# 研究授權：憑據只從環境變數來。安裝器若在沒有這些變數的 shell 裡執行，
-# 從使用者／機器環境補回，避免更新後 Hub 失去 DeepSeek 研究能力。
-if (-not $env:DEEPSEEK_API_KEY) {
-    $env:DEEPSEEK_API_KEY = [Environment]::GetEnvironmentVariable('DEEPSEEK_API_KEY', 'Machine')
-    if (-not $env:DEEPSEEK_API_KEY) { $env:DEEPSEEK_API_KEY = [Environment]::GetEnvironmentVariable('DEEPSEEK_API_KEY', 'User') }
+if (-not $SkipHub) {
+    # Hub 延續既有研究設定，單獨更新本機工具時無須讀取這些環境變數。
+    if (-not $env:DEEPSEEK_API_KEY) {
+        $env:DEEPSEEK_API_KEY = [Environment]::GetEnvironmentVariable('DEEPSEEK_API_KEY', 'Machine')
+        if (-not $env:DEEPSEEK_API_KEY) { $env:DEEPSEEK_API_KEY = [Environment]::GetEnvironmentVariable('DEEPSEEK_API_KEY', 'User') }
+    }
+    if (-not $env:ACE_RESEARCH_CONFIG_FILE) {
+        $env:ACE_RESEARCH_CONFIG_FILE = [Environment]::GetEnvironmentVariable('ACE_RESEARCH_CONFIG_FILE', 'User')
+    }
+    & node (Join-Path $installDir 'agent\cli.mjs') hub --background
+    if ($LASTEXITCODE -ne 0) { throw 'Hub did not start; rollback backup is preserved.' }
 }
-if (-not $env:ACE_RESEARCH_CONFIG_FILE) {
-    $env:ACE_RESEARCH_CONFIG_FILE = [Environment]::GetEnvironmentVariable('ACE_RESEARCH_CONFIG_FILE', 'User')
-}
-& node (Join-Path $installDir 'agent\cli.mjs') hub --background
-if ($LASTEXITCODE -ne 0) { throw 'Hub did not start; rollback backup is preserved.' }
 Write-Host ('Updated ' + $version + '. Reload the extension and refresh the ACE page.')
 Write-Host ('Verified rollback backup: ' + $backupRoot)

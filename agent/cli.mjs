@@ -4,7 +4,7 @@ import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import * as ACE from './lib/ace.mjs';
 import * as Official from './lib/official.mjs';
-import { config, readJson, writeJson, exists } from './lib/config.mjs';
+import { config, localSettings, readJson, writeJson, exists } from './lib/config.mjs';
 import { hubJson, hubRequest } from './lib/hubclient.mjs';
 import fs from 'node:fs/promises';
 
@@ -21,7 +21,7 @@ async function hubTry(pathname, { method = 'GET', body, timeoutMs = 1200 } = {})
     }
 }
 function usage() {
-    console.log(`ACE Music 批量下載器 CLI  v1.10.2
+    console.log(`ACE Music 批量下載器 CLI  v1.10.3
 
 用法：
   node cli.mjs create capabilities            Create 頁面完整 API 參數契約
@@ -80,6 +80,7 @@ function usage() {
   node cli.mjs watch [--background|--status|--stop] 靜默背景監看：有新檔案自動整理分類
   node cli.mjs classify-audio                   依音頻屬性分類（BPM/調性/能量/樂器類型，hardlink 不佔空間）
   node cli.mjs tidy-all [--background|--status] 一鍵自動整理：舊檔→成品MP3→採樣包→檔案分類
+  node cli.mjs browser-intake --json           整理 Chrome 本批已完成檔案（由 stdin 讀入清單）
   node cli.mjs cache [status|clear]            查看/清除快取（歌單、檔案索引）
   node cli.mjs extract-mp3 --status            查看背景補齊進度
 
@@ -162,11 +163,34 @@ function printJson(value) {
     console.log(JSON.stringify(value, null, 2));
 }
 
+async function readBrowserIntake() {
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of process.stdin) {
+        length += chunk.length;
+        if (length > 512 * 1024) throw new Error('單次整理清單超過上限');
+        chunks.push(chunk);
+    }
+    const input = JSON.parse(Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, ''));
+    if (!input || !Array.isArray(input.files) || Object.keys(input).some((key) => !['files', 'root'].includes(key))) throw new Error('單次整理清單格式無效');
+    return input;
+}
+
 async function main() {
     const argv = process.argv.slice(2);
     const cmd = argv[0];
     const args = parseArgs(argv.slice(1));
     const cfg = config();
+    if (cmd === 'browser-intake') {
+        try {
+            const { organizeBrowserIntake } = await import('./lib/browser-intake.mjs');
+            const { files, root } = await readBrowserIntake();
+            const browserDownloadDir = process.env.ACE_BROWSER_DOWNLOAD_DIR || localSettings(cfg.stateDir).browserDownloadDir || undefined;
+            return printJson(await organizeBrowserIntake({ cfg, files, root, browserDownloadDir }));
+        } catch (error) {
+            return printJson({ ok: false, code: error.code || 'BROWSER_INTAKE_FAILED', error: '本機批次整理未完成，下載檔案已保留。', received: 0, copied: 0, skipped: 0, failed: 0 });
+        }
+    }
     if (cmd === 'local-index') {
         try {
             if (args.flags.native && args.flags.full) throw new Error('native 模式只提供 compact 索引；完整資料請使用 Hub API');

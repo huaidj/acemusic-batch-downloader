@@ -203,6 +203,7 @@ chrome.downloads.onChanged.addListener((delta) => {
       const mismatch = actual ? !actual.toLowerCase().endsWith('\\' + wanted.toLowerCase()) : false;
       item.done({
         ok: true,
+        downloadId: delta.id,
         absolute: actual,
         bytes: (record && record.fileSize) || 0,
         mismatch,
@@ -274,6 +275,116 @@ function hostRequest(payload, timeoutMs = 30000) {
             reject(err);
         }
     });
+}
+
+const BROWSER_INTAKE_BATCH_SIZE = 200;
+const BROWSER_INTAKE_KINDS = new Set(['mp3', 'wav', 'stems', 'cover', 'midi', 'musicxml']);
+
+function intakePathKey(value) {
+  if (typeof value !== 'string' || value.length > 32767 || !/^[a-z]:[\\/]/i.test(value) || /[\x00-\x1f]/.test(value) || value.slice(2).includes(':')) return '';
+  const normalized = value.replaceAll('/', '\\').toLowerCase();
+  return normalized.slice(3).split('\\').some((part) => !part || part === '.' || part === '..') ? '' : normalized;
+}
+
+function intakeToken(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 300 && !/[\x00-\x1f]/.test(value);
+}
+
+function lookupBrowserDownload(id) {
+  return new Promise((resolve) => {
+    try {
+      chrome.downloads.search({ id }, (records) => {
+        if (chrome.runtime.lastError) resolve(null);
+        else resolve(records?.find((record) => record.id === id) || null);
+      });
+    } catch (_) { resolve(null); }
+  });
+}
+
+function isOwnCompletedDownload(record) {
+  return record?.state === 'complete' && record.byExtensionId === chrome.runtime.id && !!intakePathKey(record.filename);
+}
+
+function intakeMoveKey(id) { return `aceIntakeMove:${id}`; }
+
+async function moveAndRecordDownload(msg) {
+  const result = await hostRequest({ cmd: 'move', moves: msg.moves || [] }, 90000);
+  if (!result?.ok || !Number.isSafeInteger(msg.downloadId) || msg.downloadId < 0 || msg.moves?.length !== 1 || !chrome.storage.session) return result;
+  const record = await lookupBrowserDownload(msg.downloadId);
+  if (!isOwnCompletedDownload(record) || intakePathKey(record.filename) !== intakePathKey(msg.moves[0].from)) return result;
+  const from = intakePathKey(record.filename);
+  const change = [...(result.moved || []), ...(result.deduped || [])].find((item) => intakePathKey(item?.from) === from && intakePathKey(item?.to));
+  if (change) {
+    try { await chrome.storage.session.set({ [intakeMoveKey(msg.downloadId)]: { from, to: intakePathKey(change.to) } }); }
+    catch (_) { /* The browser completion remains available even if its rename proof cannot be saved. */ }
+  }
+  return result;
+}
+
+async function organizeBrowserIntake(msg, sender) {
+  if (sender?.id !== chrome.runtime.id) return { ok: false, error: '不接受非本擴充功能的整理請求' };
+  const { files, root } = msg;
+  if (!Array.isArray(files) || !files.length || files.length > BROWSER_INTAKE_BATCH_SIZE || typeof root !== 'string' || root.length > 80 || !root.trim() || /[\\/:*?"<>|\x00-\x1f]/.test(root) || /^\.+$/.test(root)) {
+    return { ok: false, error: '批次整理資料格式不正確' };
+  }
+
+  const accepted = [];
+  const rejected = [];
+  const seen = new Set();
+  const storage = chrome.storage.session;
+  const moveKeys = files.filter((item) => Number.isSafeInteger(item?.downloadId) && item.downloadId >= 0).map((item) => intakeMoveKey(item.downloadId));
+  let moves = {};
+  try { if (storage && moveKeys.length) moves = await storage.get(moveKeys); } catch (_) { /* Only exact Chrome paths will be accepted. */ }
+
+  for (const [index, item] of files.entries()) {
+    const pathKey = intakePathKey(item?.path);
+    if (!pathKey || !intakeToken(item.taskId) || !intakeToken(item.key) || !BROWSER_INTAKE_KINDS.has(item.kind) || !Number.isSafeInteger(item.downloadId) || item.downloadId < 0) {
+      rejected.push({ index, status: 'failed', code: 'INVALID_COMPLETION' });
+      continue;
+    }
+    if (seen.has(item.downloadId)) {
+      rejected.push({ index, status: 'skipped', code: 'DUPLICATE_COMPLETION' });
+      continue;
+    }
+    const record = await lookupBrowserDownload(item.downloadId);
+    const original = intakePathKey(record?.filename);
+    const move = moves[intakeMoveKey(item.downloadId)];
+    const isRenamed = original && move?.from === original && move.to === pathKey;
+    if (!isOwnCompletedDownload(record) || (original !== pathKey && !isRenamed) || (record?.exists === false && !isRenamed)) {
+      rejected.push({ index, status: 'failed', kind: item.kind, code: 'UNVERIFIED_DOWNLOAD' });
+      continue;
+    }
+    seen.add(item.downloadId);
+    const size = Number.isSafeInteger(record.fileSize) && record.fileSize > 0 ? record.fileSize : null;
+    accepted.push({ index, downloadId: item.downloadId, file: {
+      path: isRenamed ? item.path : record.filename,
+      taskId: item.taskId,
+      kind: item.kind,
+      key: item.key,
+      ...(size !== null ? { size } : {}),
+    } });
+  }
+
+  const report = { received: files.length, copied: 0, skipped: rejected.filter((item) => item.status === 'skipped').length,
+    failed: rejected.filter((item) => item.status === 'failed').length, results: rejected };
+  if (!accepted.length) return { ok: report.failed === 0, data: report };
+
+  const response = await hostRequest({ cmd: 'browser-intake', root, files: accepted.map((item) => item.file) }, 240000);
+  const data = response?.data;
+  if (!response?.ok || !data || !['copied', 'skipped', 'failed'].every((key) => Number.isSafeInteger(data[key]) && data[key] >= 0) || data.copied + data.skipped + data.failed !== accepted.length) {
+    const unsupported = /unknown cmd|未知指令/i.test(String(response?.error || ''));
+    return { ok: false, error: unsupported ? '本機整理工具版本較舊，請更新後再整理' : '本機工具未回報本批整理結果，請查看已下載檔案', code: unsupported ? 'HOST_UPGRADE_REQUIRED' : 'HOST_NO_INTAKE_REPORT' };
+  }
+  for (const key of ['copied', 'skipped', 'failed']) report[key] += data[key];
+  const completedMoveKeys = [];
+  for (const item of Array.isArray(data.results) ? data.results : []) {
+    const acceptedItem = accepted[item?.index];
+    if (!acceptedItem || !['copied', 'skipped', 'failed'].includes(item.status)) continue;
+    report.results.push({ ...item, index: acceptedItem.index });
+    if (item.status === 'copied' || item.status === 'skipped') completedMoveKeys.push(intakeMoveKey(acceptedItem.downloadId));
+  }
+  try { if (storage && completedMoveKeys.length) await storage.remove(completedMoveKeys); } catch (_) { /* Organizing completed even if old rename receipts remain. */ }
+  return { ok: report.failed === 0, data: report };
 }
 
 const PAGE_EXPORT_NAMES = new Set(['page-songs', 'page-unavailable', 'page-events', 'page-favorites']);
@@ -474,7 +585,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'ACE_HOST_PING':
       return respondLater(() => hostRequest({ cmd: 'ping' }, 8000), sendResponse);
     case 'ACE_HOST_MOVE':
-      return respondLater(() => hostRequest({ cmd: 'move', moves: msg.moves || [] }, 90000), sendResponse);
+      return respondLater(() => moveAndRecordDownload(msg), sendResponse);
     case 'ACE_HOST_LIST':
       return respondLater(() => hostRequest({ cmd: 'list', maxDepth: msg.maxDepth || 2, extensions: msg.extensions || [], limit: msg.limit || 5000 }, 30000), sendResponse);
     case 'ACE_HOST_READ':
@@ -483,6 +594,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return respondLater(() => hostRequest({ cmd: 'organize', commit: !!msg.commit }, 200000), sendResponse);
     case 'ACE_HOST_TIDY':
       return respondLater(() => hostRequest({ cmd: 'tidy' }, 30000), sendResponse);
+    case 'ACE_HOST_BROWSER_INTAKE':
+      return respondLater(() => organizeBrowserIntake(msg, sender), sendResponse);
     case 'ACE_HOST_DEDUPE_CUSTOM':
       return respondLater(() => hostRequest({ cmd: 'dedupe-custom' }, 130000), sendResponse);
     case 'ACE_HOST_EXTRACT_MP3':
