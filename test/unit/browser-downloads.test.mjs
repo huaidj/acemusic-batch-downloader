@@ -10,11 +10,12 @@ const SOURCE = fs.readFileSync(path.join(ROOT, 'src/background.js'), 'utf8');
 const PLAYER = fs.readFileSync(path.join(ROOT, 'player/public/app.js'), 'utf8');
 const ALIAS_HELPERS = PLAYER.slice(PLAYER.indexOf('  function resolveFileAlias('), PLAYER.indexOf('  function applyLibraryFileAliases('));
 
-function harness({ native } = {}) {
+const INTAKE_QUEUE_KEY = 'aceBrowserIntakeQueueV1';
+
+function harness({ native, local = new Map(), records = new Map() } = {}) {
   const listeners = {};
   const callbacks = [];
   const timers = new Map();
-  const records = new Map();
   const session = new Map();
   const cancelled = [];
   let timerId = 0;
@@ -28,14 +29,21 @@ function harness({ native } = {}) {
       search: ({ id }, callback) => callback([records.get(id) || { filename: 'F:\\isolated\\unknown.mp3', fileSize: 100 }]),
     },
     alarms: { onAlarm: event('alarm') }, cookies: { onChanged: event('cookies') },
-    storage: { local: { get: async () => ({}), set: async () => {} } },
+    storage: { local: {
+      get: async (keys) => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).filter((key) => local.has(key)).map((key) => [key, structuredClone(local.get(key))])),
+      set: async (values) => { for (const [key, value] of Object.entries(values)) local.set(key, structuredClone(value)); },
+    } },
     action: {}, tabs: { query: (_args, callback) => callback([]) },
   };
   if (native) {
     chrome.runtime.connectNative = () => ({
       onMessage: event('nativeMessage'),
       onDisconnect: event('nativeDisconnect'),
-      postMessage: (msg) => listeners.nativeMessage({ reqId: msg.reqId, ...native(JSON.parse(JSON.stringify(msg))) }),
+      postMessage: (msg) => {
+        const reply = native(JSON.parse(JSON.stringify(msg)));
+        if (reply?.then) reply.then((value) => listeners.nativeMessage({ reqId: msg.reqId, ...value }));
+        else if (reply !== undefined) listeners.nativeMessage({ reqId: msg.reqId, ...reply });
+      },
     });
     chrome.storage.session = {
       get: async (keys) => Object.fromEntries(keys.filter((key) => session.has(key)).map((key) => [key, session.get(key)])),
@@ -54,7 +62,7 @@ function harness({ native } = {}) {
   const complete = (id, filename) => { records.set(id, { filename: 'F:\\isolated\\' + filename.replaceAll('/', '\\'), fileSize: 100 }); listeners.changed({ id, state: { current: 'complete' } }); };
   const pendingCounts = () => JSON.parse(vm.runInContext('JSON.stringify({ pending: pending.size, names: namedQueue.size, ids: namedById.size, waiters: filenameWaiters.size })', context));
   const message = (msg, sender = { id: chrome.runtime.id }) => new Promise((resolve) => listeners.message(msg, sender, (reply) => resolve(JSON.parse(JSON.stringify(reply)))));
-  return { chrome, callbacks, start, determine, complete, cancelled, pendingCounts, timers, records, message, session };
+  return { chrome, callbacks, start, determine, complete, cancelled, pendingCounts, timers, records, message, session, local };
 }
 
 test('同 URL：較早請求啟動失敗，只刪自己的命名 entry，不誤用另一首歌名稱', async () => {
@@ -139,6 +147,7 @@ test('合法A..B檔名可下載；絕對路徑、反斜線與真正 traversal se
 test('瀏覽器整理僅派送本擴充功能已完成、路徑一致的下載，並逐項回報結果', async () => {
   const calls = [];
   const h = harness({ native: (msg) => {
+    if (msg.cmd === 'ping') return { ok: true };
     calls.push(msg);
     return { ok: true, exitCode: 1, data: { received: 2, copied: 1, skipped: 0, failed: 1,
       results: [{ index: 0, status: 'copied', kind: 'wav', format: 'flac' }, { index: 1, status: 'failed', code: 'SIZE_CHANGED' }] } };
@@ -176,21 +185,139 @@ test('自動修正檔名後使用本機工具回報的真實路徑，舊版整�
   const from = 'C:\\fixture\\曲庫\\舊.wav';
   const to = 'C:\\fixture\\曲庫\\新 (2).wav';
   const calls = [];
-  let supported = false;
   const h = harness({ native: (msg) => {
+    if (msg.cmd === 'ping') return { ok: true };
     calls.push(msg);
     if (msg.cmd === 'move') return { ok: true, movedCount: 1, moved: [{ from, to }] };
-    if (!supported) return { ok: false, error: 'unknown cmd: browser-intake' };
-    return { ok: true, data: { received: 1, copied: 1, skipped: 0, failed: 0, results: [{ index: 0, status: 'copied' }] } };
+    return { ok: false, error: 'unknown cmd: browser-intake' };
   } });
   h.records.set(1, { id: 1, filename: from, fileSize: 64, state: 'complete', byExtensionId: h.chrome.runtime.id, exists: false });
   await h.message({ type: 'ACE_HOST_MOVE', downloadId: 1, moves: [{ from, to: 'C:\\fixture\\曲庫\\新.wav' }] });
   const input = { type: 'ACE_HOST_BROWSER_INTAKE', root: '曲庫', files: [{ downloadId: 1, path: to, taskId: 'track-1', kind: 'wav', key: 'wav' }] };
   assert.equal((await h.message(input)).code, 'HOST_UPGRADE_REQUIRED');
-  supported = true;
-  assert.equal((await h.message(input)).data.copied, 1);
+  h.records.get(1).fileSize = -1;
+  const restarted = harness({ local: h.local, records: h.records, native: (msg) => {
+    if (msg.cmd === 'ping') return { ok: true };
+    calls.push(msg);
+    return { ok: true, data: { received: 1, copied: 1, skipped: 0, failed: 0, results: [{ index: 0, status: 'copied' }] } };
+  } });
+  assert.equal(restarted.session.size, 0);
+  assert.equal((await restarted.message({ type: 'ACE_BROWSER_INTAKE_RETRY', root: '曲庫' })).data.copied, 1);
   assert.equal(calls[2].files[0].path, to);
-  assert.equal(h.session.size, 0);
+});
+
+function intakeFixture(h, downloadId, root = '曲庫') {
+  const filename = `C:\\fixture\\${root}\\Take ${downloadId}.wav`;
+  h.records.set(downloadId, { id: downloadId, state: 'complete', fileSize: 1024, filename, exists: true,
+    startTime: '2026-11-23T04:00:00.000Z', byExtensionId: h.chrome.runtime.id, url: 'https://example.invalid/secret' });
+  return { type: 'ACE_HOST_BROWSER_INTAKE', root, files: [{ downloadId, path: filename, taskId: `task-${downloadId}`, kind: 'wav', key: 'wav', url: 'https://example.invalid/secret' }] };
+}
+
+function successfulIntake(msg) {
+  return { ok: true, data: { received: msg.files.length, copied: 0, skipped: msg.files.length, failed: 0,
+    results: msg.files.map((_, index) => ({ index, status: 'skipped' })) } };
+}
+
+test('本機工具離線先保留已核對檔案，重啟後補整理且不重下載', async () => {
+  const h = harness();
+  const input = intakeFixture(h, 42);
+  const offline = await h.message(input);
+  assert.equal(offline.code, 'HOST_UNAVAILABLE');
+  assert.equal(offline.pending, 1);
+  assert.equal(offline.unknown, 0);
+  const stored = h.local.get(INTAKE_QUEUE_KEY);
+  assert.equal(stored.version, 1);
+  assert.doesNotMatch(JSON.stringify(stored), /https?:|secret/);
+  stored.entries[0].file = Object.fromEntries(Object.entries(stored.entries[0].file).reverse());
+  const resumed = harness({ local: h.local, records: h.records, native: (msg) => {
+    if (msg.cmd === 'ping') {
+      assert.equal(h.local.get(INTAKE_QUEUE_KEY).entries[0].status, 'pending');
+      return { ok: true };
+    }
+    assert.equal(h.local.get(INTAKE_QUEUE_KEY).entries[0].status, 'unknown');
+    assert.equal(msg.cmd, 'browser-intake');
+    assert.equal(msg.files[0].path, input.files[0].path);
+    return successfulIntake(msg);
+  } });
+  assert.deepEqual(await resumed.message({ type: 'ACE_BROWSER_INTAKE_STATUS', root: '其他目錄' }), { ok: true, pending: 0, unknown: 0, failed: 0 });
+  assert.deepEqual(await resumed.message({ type: 'ACE_BROWSER_INTAKE_STATUS', root: input.root }), { ok: true, pending: 1, unknown: 0, failed: 0 });
+  assert.equal((await resumed.message({ ...input, enqueueOnly: true })).pending, 1);
+  const repaired = await resumed.message({ type: 'ACE_BROWSER_INTAKE_RETRY', root: input.root });
+  assert.equal(repaired.data.skipped, 1);
+  assert.equal(repaired.pending + repaired.unknown + repaired.failed, 0);
+  assert.equal(resumed.callbacks.length, 0);
+});
+
+test('整理寫入期間其他分頁仍可記錄下載，未確認結果只允許手動核對', async () => {
+  let finish;
+  let started;
+  const local = new Map();
+  let calls = 0;
+  const began = new Promise((resolve) => { started = resolve; });
+  const h = harness({ local, native: (msg) => {
+    if (msg.cmd === 'ping') return { ok: true };
+    calls++;
+    assert.equal(local.get(INTAKE_QUEUE_KEY).entries[0].status, 'unknown');
+    return new Promise((resolve) => { finish = resolve; started(msg); });
+  } });
+  const first = intakeFixture(h, 41);
+  const inFlight = h.message(first);
+  await began;
+  const second = await h.message({ ...intakeFixture(h, 42), enqueueOnly: true });
+  assert.deepEqual([second.pending, second.unknown], [1, 1]);
+  const concurrent = await h.message(intakeFixture(h, 43));
+  assert.equal(concurrent.code, 'INTAKE_BUSY');
+  assert.equal(concurrent.pending, 2);
+  assert.equal((await h.message({ type: 'ACE_BROWSER_INTAKE_STATUS' })).unknown, 1);
+
+  finish({ ok: true, data: { received: 1, copied: 1, skipped: 0, failed: 0,
+    results: [{ index: 0, status: 'copied' }], indexError: { message: 'index write failed' } } });
+  assert.equal((await inFlight).code, 'HOST_NO_INTAKE_REPORT');
+  assert.equal(calls, 1);
+  const restarted = harness({ local, records: h.records, native: (msg) => {
+    if (msg.cmd === 'ping') return { ok: true };
+    calls++;
+    return successfulIntake(msg);
+  } });
+  const repeated = await restarted.message(first);
+  assert.equal(repeated.code, 'INTAKE_REVIEW_REQUIRED');
+  const automatic = await restarted.message({ type: 'ACE_BROWSER_INTAKE_RETRY', root: '曲庫', pendingOnly: true, downloadIds: [41, 42] });
+  assert.equal(automatic.data.skipped, 1);
+  assert.equal(automatic.data.results[0].index, 1);
+  assert.deepEqual([automatic.pending, automatic.unknown], [1, 1]);
+  assert.equal(calls, 2);
+  const manual = await restarted.message({ type: 'ACE_BROWSER_INTAKE_RETRY', root: '曲庫' });
+  assert.equal(manual.data.skipped, 2);
+  assert.deepEqual([manual.pending, manual.unknown], [0, 0]);
+  assert.equal(restarted.callbacks.length, 0);
+});
+
+test('確定曲庫忙碌保留待整理，暫存寫入失敗不派送', async () => {
+  let nativeCalls = 0;
+  const h = harness({ native: (msg) => {
+    if (msg.cmd === 'ping') return { ok: true };
+    nativeCalls++;
+    return { ok: true, data: { ok: false, code: 'LIBRARY_BUSY', retryable: true, received: 0 } };
+  } });
+  const reply = await h.message(intakeFixture(h, 31));
+  assert.equal(reply.code, 'LIBRARY_BUSY');
+  assert.deepEqual([reply.pending, reply.unknown], [1, 0]);
+
+  h.chrome.storage.local.set = async () => { throw new Error('quota exceeded'); };
+  assert.equal((await h.message(intakeFixture(h, 32))).code, 'INTAKE_QUEUE_UNAVAILABLE');
+  assert.equal(nativeCalls, 1);
+});
+
+test('重新整理前核對 Chrome 下載紀錄，編號被重用就保留失敗狀態', async () => {
+  let nativeCalls = 0;
+  const h = harness({ native: () => { nativeCalls++; return { ok: true }; } });
+  const input = intakeFixture(h, 37);
+  assert.equal((await h.message({ ...input, enqueueOnly: true })).pending, 1);
+  h.records.get(37).startTime = '2026-11-23T05:00:00.000Z';
+  const retry = await h.message({ type: 'ACE_BROWSER_INTAKE_RETRY', root: input.root });
+  assert.deepEqual([retry.pending, retry.unknown, retry.failed], [0, 0, 1]);
+  assert.equal(retry.data.results[0].code, 'UNVERIFIED_DOWNLOAD');
+  assert.equal(nativeCalls, 0);
 });
 
 function shuffleHarness(state, stored = new Map()) {

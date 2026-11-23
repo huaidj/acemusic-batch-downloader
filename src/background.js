@@ -258,7 +258,7 @@ function hostRequest(payload, timeoutMs = 30000) {
         try {
             port = getNativePort();
         } catch (err) {
-            reject(new Error('本機工具未安裝或無法啟動：' + err.message));
+            reject(Object.assign(new Error('本機工具未安裝或無法啟動：' + err.message), { notSubmitted: true }));
             return;
         }
         const reqId = ++nativeSeq;
@@ -272,13 +272,19 @@ function hostRequest(payload, timeoutMs = 30000) {
         } catch (err) {
             clearTimeout(timer);
             nativePending.delete(reqId);
-            reject(err);
+            reject(Object.assign(new Error(err?.message || '本機工具無法接收請求'), { notSubmitted: true }));
         }
     });
 }
 
 const BROWSER_INTAKE_BATCH_SIZE = 200;
 const BROWSER_INTAKE_KINDS = new Set(['mp3', 'wav', 'stems', 'cover', 'midi', 'musicxml']);
+const INTAKE_QUEUE_KEY = 'aceBrowserIntakeQueueV1';
+const INTAKE_QUEUE_LIMIT = 2000;
+const INTAKE_QUEUE_CHAR_LIMIT = 512 * 1024;
+const INTAKE_RETRY_SIZE = 40;
+let intakeMutation = Promise.resolve();
+let intakeBusy = false;
 
 function intakePathKey(value) {
   if (typeof value !== 'string' || value.length > 32767 || !/^[a-z]:[\\/]/i.test(value) || /[\x00-\x1f]/.test(value) || value.slice(2).includes(':')) return '';
@@ -305,6 +311,184 @@ function isOwnCompletedDownload(record) {
   return record?.state === 'complete' && record.byExtensionId === chrome.runtime.id && !!intakePathKey(record.filename);
 }
 
+function intakeRoot(value) {
+  return typeof value === 'string' && value.length <= 80 && !!value.trim() && !/[\\/:*?"<>|\x00-\x1f]/.test(value) && !/^\.+$/.test(value);
+}
+
+function intakeDownloadId(id) { return Number.isSafeInteger(id) && id >= 0; }
+
+function intakeFile(item) {
+  return !!intakePathKey(item?.path) && intakeToken(item.taskId) && intakeToken(item.key) && BROWSER_INTAKE_KINDS.has(item.kind);
+}
+
+function intakeQueueId({ root, downloadId }) { return `${root.toLowerCase()}\u0000${downloadId}`; }
+
+function matchesIntakeRoot(entry, root) { return !root || entry.root.toLowerCase() === root.toLowerCase(); }
+
+function intakeCounts(entries, root) {
+  const counts = { pending: 0, unknown: 0, failed: 0 };
+  for (const entry of entries.values()) if (matchesIntakeRoot(entry, root)) counts[entry.status]++;
+  return counts;
+}
+
+async function readIntakeQueue() {
+  const value = (await chrome.storage.local.get([INTAKE_QUEUE_KEY]))[INTAKE_QUEUE_KEY];
+  if (value === undefined) return new Map();
+  if (value?.version !== 1 || !Array.isArray(value.entries) || value.entries.length > INTAKE_QUEUE_LIMIT || JSON.stringify(value).length > INTAKE_QUEUE_CHAR_LIMIT) {
+    throw new Error('待整理清單格式不正確');
+  }
+  const entries = new Map();
+  for (const entry of value.entries) {
+    if (!intakeRoot(entry?.root) || !intakeDownloadId(entry.downloadId) || !intakePathKey(entry.originPath) ||
+        !(entry.startedAt === null || typeof entry.startedAt === 'string' && entry.startedAt.length <= 50) ||
+        !intakeFile(entry.file) || (entry.file.size !== undefined && (!Number.isSafeInteger(entry.file.size) || entry.file.size <= 0)) ||
+        !['pending', 'unknown', 'failed'].includes(entry.status) || Object.keys(entry.file).some((key) => !['path', 'taskId', 'kind', 'key', 'size'].includes(key)) ||
+        (entry.code !== undefined && (typeof entry.code !== 'string' || !/^[A-Z0-9_]{1,80}$/.test(entry.code))) ||
+        Object.keys(entry).some((key) => !['root', 'downloadId', 'originPath', 'startedAt', 'file', 'status', 'code'].includes(key))) {
+      throw new Error('待整理清單含不正確的檔案紀錄');
+    }
+    const id = intakeQueueId(entry);
+    if (entries.has(id)) throw new Error('待整理清單含重複的檔案紀錄');
+    entries.set(id, entry);
+  }
+  return entries;
+}
+
+function updateIntakeQueue(update) {
+  const mutation = intakeMutation.then(async () => {
+    const entries = await readIntakeQueue();
+    const value = update(entries);
+    let chars = JSON.stringify({ version: 1, entries: [...entries.values()] }).length;
+    for (const [id, entry] of entries) {
+      if (entries.size <= INTAKE_QUEUE_LIMIT && chars <= INTAKE_QUEUE_CHAR_LIMIT) break;
+      if (entry.status === 'failed') {
+        chars -= JSON.stringify(entry).length + 1;
+        entries.delete(id);
+      }
+    }
+    if (entries.size > INTAKE_QUEUE_LIMIT || chars > INTAKE_QUEUE_CHAR_LIMIT) {
+      throw Object.assign(new Error('待整理清單已滿，請先補整理現有批次'), { code: 'INTAKE_QUEUE_FULL' });
+    }
+    await chrome.storage.local.set({ [INTAKE_QUEUE_KEY]: { version: 1, entries: [...entries.values()] } });
+    return value;
+  });
+  intakeMutation = mutation.catch(() => {});
+  return mutation;
+}
+
+function intakeStartedAt(record) { return typeof record?.startTime === 'string' && record.startTime.length <= 50 ? record.startTime : null; }
+
+function intakeReportedSize(record) { return Number.isSafeInteger(record.fileSize) && record.fileSize > 0 ? record.fileSize : null; }
+
+function sameIntakeIdentity(previous, current) {
+  return previous.originPath === current.originPath && previous.startedAt === current.startedAt &&
+    intakePathKey(previous.file.path) === intakePathKey(current.file.path) &&
+    previous.file.taskId === current.file.taskId && previous.file.kind === current.file.kind && previous.file.key === current.file.key &&
+    (previous.file.size === undefined || current.file.size === undefined || previous.file.size === current.file.size);
+}
+
+async function stillVerifiedIntake(entry) {
+  const record = await lookupBrowserDownload(entry.downloadId);
+  if (!isOwnCompletedDownload(record) || intakePathKey(record.filename) !== entry.originPath || intakeStartedAt(record) !== entry.startedAt) return false;
+  const size = intakeReportedSize(record);
+  if (size !== null && entry.file.size !== undefined && size !== entry.file.size) return false;
+  return record.exists !== false || intakePathKey(entry.file.path) !== entry.originPath;
+}
+
+function intakeReport(received, results) {
+  const counts = { copied: 0, skipped: 0, failed: 0 };
+  for (const item of results) counts[item.status]++;
+  return { received, ...counts, results };
+}
+
+function nativeIntakeResults(response, count) {
+  const data = response?.data;
+  if (!response?.ok || data?.indexError || data?.received !== count || !Array.isArray(data.results) || data.results.length !== count) return null;
+  const indices = new Set();
+  for (const item of data.results) {
+    if (!Number.isSafeInteger(item?.index) || item.index < 0 || item.index >= count || indices.has(item.index) || !['copied', 'skipped', 'failed'].includes(item.status)) return null;
+    indices.add(item.index);
+  }
+  const observed = intakeReport(count, data.results);
+  return ['copied', 'skipped', 'failed'].every((key) => observed[key] === data[key]) ? data.results : null;
+}
+
+async function sendQueuedIntake(candidateIds, indices, allowUnknown = false) {
+  if (!candidateIds.length) return { results: [] };
+  if (intakeBusy) return { results: [], code: 'INTAKE_BUSY', error: '本機工具正在整理另一批檔案' };
+  intakeBusy = true;
+  const results = [];
+  const verified = [];
+  const missing = [];
+  try {
+    const queue = await readIntakeQueue();
+    for (const id of candidateIds) {
+      const entry = queue.get(id);
+      if (!entry || entry.status !== 'pending' && !(allowUnknown && entry.status === 'unknown')) continue;
+      if (await stillVerifiedIntake(entry)) verified.push(entry);
+      else {
+        missing.push(entry);
+        results.push({ index: indices.get(id), kind: entry.file.kind, code: 'UNVERIFIED_DOWNLOAD', status: 'failed' });
+      }
+    }
+    if (missing.length) await updateIntakeQueue((current) => {
+      for (const entry of missing) current.set(intakeQueueId(entry), { ...entry, status: 'failed', code: 'UNVERIFIED_DOWNLOAD' });
+    });
+    if (!verified.length) return { results };
+
+    let hello;
+    try { hello = await hostRequest({ cmd: 'ping' }, 8000); } catch (_) { /* No file request has been submitted. */ }
+    if (!hello?.ok) return { results, code: 'HOST_UNAVAILABLE', error: '連不上本機整理工具，已保留待整理清單' };
+
+    // Record uncertainty before IPC so worker shutdown cannot leave an in-flight item marked safe for automatic replay.
+    await updateIntakeQueue((current) => {
+      for (const entry of verified) current.set(intakeQueueId(entry), { ...entry, status: 'unknown' });
+    });
+    let response;
+    let notSubmitted = false;
+    try { response = await hostRequest({ cmd: 'browser-intake', root: verified[0].root, files: verified.map((entry) => entry.file) }, 240000); }
+    catch (error) { notSubmitted = error?.notSubmitted === true; }
+
+    const oldHost = /unknown cmd|未知指令/i.test(String(response?.error || ''));
+    const libraryBusy = response?.data?.code === 'LIBRARY_BUSY' && response.data?.retryable === true;
+    if (oldHost || libraryBusy || notSubmitted) {
+      await updateIntakeQueue((current) => {
+        for (const entry of verified) current.set(intakeQueueId(entry), entry);
+      });
+      if (oldHost) return { results, code: 'HOST_UPGRADE_REQUIRED', error: '本機整理工具版本較舊，請更新後再補整理' };
+      if (libraryBusy) return { results, code: 'LIBRARY_BUSY', error: '本機曲庫正在使用，已保留待整理清單' };
+      return { results, code: 'HOST_UNAVAILABLE', error: '連不上本機整理工具，已保留待整理清單' };
+    }
+    const nativeResults = nativeIntakeResults(response, verified.length);
+    if (!nativeResults) return { results, code: 'HOST_NO_INTAKE_REPORT', error: '本批整理結果未確認，可手動補整理' };
+
+    const moveKeys = [];
+    await updateIntakeQueue((current) => {
+      for (const item of nativeResults) {
+        const entry = verified[item.index];
+        const id = intakeQueueId(entry);
+        results.push({ ...item, index: indices.get(id) });
+        if (item.status === 'failed') {
+          const code = typeof item.code === 'string' && /^[A-Z0-9_]{1,80}$/.test(item.code) ? item.code : 'INTAKE_FAILED';
+          current.set(id, { ...entry, status: 'failed', code });
+        } else {
+          current.delete(id);
+          moveKeys.push(intakeMoveKey(entry.downloadId));
+        }
+      }
+    });
+    try { if (chrome.storage.session && moveKeys.length) await chrome.storage.session.remove(moveKeys); } catch (_) { /* The new index is already committed. */ }
+    return { results };
+  } finally {
+    intakeBusy = false;
+  }
+}
+
+function withIntakeStorageReply(work) {
+  return work().catch((error) => ({ ok: false, code: error.code === 'INTAKE_QUEUE_FULL' ? error.code : 'INTAKE_QUEUE_UNAVAILABLE',
+    error: error.code === 'INTAKE_QUEUE_FULL' ? error.message : '無法讀寫待整理清單，請檢查 Chrome 擴充功能儲存空間' }));
+}
+
 function intakeMoveKey(id) { return `aceIntakeMove:${id}`; }
 
 async function moveAndRecordDownload(msg) {
@@ -324,7 +508,7 @@ async function moveAndRecordDownload(msg) {
 async function organizeBrowserIntake(msg, sender) {
   if (sender?.id !== chrome.runtime.id) return { ok: false, error: '不接受非本擴充功能的整理請求' };
   const { files, root } = msg;
-  if (!Array.isArray(files) || !files.length || files.length > BROWSER_INTAKE_BATCH_SIZE || typeof root !== 'string' || root.length > 80 || !root.trim() || /[\\/:*?"<>|\x00-\x1f]/.test(root) || /^\.+$/.test(root)) {
+  if (!Array.isArray(files) || !files.length || files.length > BROWSER_INTAKE_BATCH_SIZE || !intakeRoot(root)) {
     return { ok: false, error: '批次整理資料格式不正確' };
   }
 
@@ -332,13 +516,13 @@ async function organizeBrowserIntake(msg, sender) {
   const rejected = [];
   const seen = new Set();
   const storage = chrome.storage.session;
-  const moveKeys = files.filter((item) => Number.isSafeInteger(item?.downloadId) && item.downloadId >= 0).map((item) => intakeMoveKey(item.downloadId));
+  const moveKeys = files.filter((item) => intakeDownloadId(item?.downloadId)).map((item) => intakeMoveKey(item.downloadId));
   let moves = {};
   try { if (storage && moveKeys.length) moves = await storage.get(moveKeys); } catch (_) { /* Only exact Chrome paths will be accepted. */ }
 
   for (const [index, item] of files.entries()) {
     const pathKey = intakePathKey(item?.path);
-    if (!pathKey || !intakeToken(item.taskId) || !intakeToken(item.key) || !BROWSER_INTAKE_KINDS.has(item.kind) || !Number.isSafeInteger(item.downloadId) || item.downloadId < 0) {
+    if (!intakeFile(item) || !intakeDownloadId(item.downloadId)) {
       rejected.push({ index, status: 'failed', code: 'INVALID_COMPLETION' });
       continue;
     }
@@ -355,36 +539,63 @@ async function organizeBrowserIntake(msg, sender) {
       continue;
     }
     seen.add(item.downloadId);
-    const size = Number.isSafeInteger(record.fileSize) && record.fileSize > 0 ? record.fileSize : null;
-    accepted.push({ index, downloadId: item.downloadId, file: {
+    const size = intakeReportedSize(record);
+    accepted.push({ index, entry: { root, downloadId: item.downloadId, originPath: original, startedAt: intakeStartedAt(record), status: 'pending', file: {
       path: isRenamed ? item.path : record.filename,
       taskId: item.taskId,
       kind: item.kind,
       key: item.key,
       ...(size !== null ? { size } : {}),
-    } });
+    } } });
   }
 
-  const report = { received: files.length, copied: 0, skipped: rejected.filter((item) => item.status === 'skipped').length,
-    failed: rejected.filter((item) => item.status === 'failed').length, results: rejected };
-  if (!accepted.length) return { ok: report.failed === 0, data: report };
+  const indices = new Map();
+  if (accepted.length) await updateIntakeQueue((queue) => {
+    for (const { index, entry } of accepted) {
+      const id = intakeQueueId(entry);
+      const prior = queue.get(id);
+      if (prior && !sameIntakeIdentity(prior, entry)) {
+        rejected.push({ index, kind: entry.file.kind, status: 'failed', code: 'INTAKE_IDENTITY_CONFLICT' });
+        continue;
+      }
+      if (!prior) queue.set(id, entry);
+      if (prior?.status === 'failed') rejected.push({ index, kind: entry.file.kind, status: 'failed', code: prior.code || 'INTAKE_FAILED' });
+      else indices.set(id, index);
+    }
+  });
 
-  const response = await hostRequest({ cmd: 'browser-intake', root, files: accepted.map((item) => item.file) }, 240000);
-  const data = response?.data;
-  if (!response?.ok || !data || !['copied', 'skipped', 'failed'].every((key) => Number.isSafeInteger(data[key]) && data[key] >= 0) || data.copied + data.skipped + data.failed !== accepted.length) {
-    const unsupported = /unknown cmd|未知指令/i.test(String(response?.error || ''));
-    return { ok: false, error: unsupported ? '本機整理工具版本較舊，請更新後再整理' : '本機工具未回報本批整理結果，請查看已下載檔案', code: unsupported ? 'HOST_UPGRADE_REQUIRED' : 'HOST_NO_INTAKE_REPORT' };
+  const attempted = msg.enqueueOnly === true ? { results: [] } : await sendQueuedIntake([...indices.keys()], indices);
+  const totals = intakeCounts(await readIntakeQueue(), root);
+  const report = intakeReport(files.length, [...rejected, ...attempted.results]);
+  const complete = report.results.length === files.length;
+  if (attempted.code) return { ok: false, ...totals, code: attempted.code, error: attempted.error, ...(report.results.length ? { data: report } : {}) };
+  if (!complete) return { ok: msg.enqueueOnly === true, ...totals, ...(msg.enqueueOnly === true ? { queued: true } : { code: 'INTAKE_REVIEW_REQUIRED' }), ...(report.results.length ? { data: report } : {}) };
+  return { ok: report.failed === 0, ...totals, data: report };
+}
+
+async function retryBrowserIntake(msg) {
+  const { root, downloadIds } = msg;
+  const queue = await readIntakeQueue();
+  const indices = new Map();
+  const pendingOnly = msg.pendingOnly === true;
+  if (pendingOnly) {
+    if (!intakeRoot(root) || !Array.isArray(downloadIds) || !downloadIds.length || downloadIds.length > INTAKE_RETRY_SIZE ||
+        !downloadIds.every(intakeDownloadId) || new Set(downloadIds).size !== downloadIds.length) {
+      return { ok: false, error: '待整理的下載編號不正確' };
+    }
+    downloadIds.forEach((downloadId, index) => indices.set(intakeQueueId({ root, downloadId }), index));
+  } else {
+    const available = [...queue.values()].filter((entry) => matchesIntakeRoot(entry, root) && ['pending', 'unknown'].includes(entry.status));
+    const rootOfBatch = available[0]?.root;
+    available.filter((entry) => matchesIntakeRoot(entry, rootOfBatch)).slice(0, INTAKE_RETRY_SIZE)
+      .forEach((entry, index) => indices.set(intakeQueueId(entry), index));
   }
-  for (const key of ['copied', 'skipped', 'failed']) report[key] += data[key];
-  const completedMoveKeys = [];
-  for (const item of Array.isArray(data.results) ? data.results : []) {
-    const acceptedItem = accepted[item?.index];
-    if (!acceptedItem || !['copied', 'skipped', 'failed'].includes(item.status)) continue;
-    report.results.push({ ...item, index: acceptedItem.index });
-    if (item.status === 'copied' || item.status === 'skipped') completedMoveKeys.push(intakeMoveKey(acceptedItem.downloadId));
-  }
-  try { if (storage && completedMoveKeys.length) await storage.remove(completedMoveKeys); } catch (_) { /* Organizing completed even if old rename receipts remain. */ }
-  return { ok: report.failed === 0, data: report };
+  const attempted = await sendQueuedIntake([...indices.keys()], indices, !pendingOnly);
+  const totals = intakeCounts(await readIntakeQueue(), root);
+  const report = intakeReport(indices.size, attempted.results);
+  return { ok: !attempted.code && report.failed === 0, ...totals,
+    ...(attempted.code ? { code: attempted.code, error: attempted.error } : {}),
+    ...(report.results.length ? { data: report } : {}) };
 }
 
 const PAGE_EXPORT_NAMES = new Set(['page-songs', 'page-unavailable', 'page-events', 'page-favorites']);
@@ -595,7 +806,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'ACE_HOST_TIDY':
       return respondLater(() => hostRequest({ cmd: 'tidy' }, 30000), sendResponse);
     case 'ACE_HOST_BROWSER_INTAKE':
-      return respondLater(() => organizeBrowserIntake(msg, sender), sendResponse);
+      return respondLater(() => withIntakeStorageReply(() => organizeBrowserIntake(msg, sender)), sendResponse);
+    case 'ACE_BROWSER_INTAKE_STATUS':
+    case 'ACE_BROWSER_INTAKE_RETRY':
+      if (sender?.id !== chrome.runtime.id || msg.root != null && !intakeRoot(msg.root)) {
+        sendResponse({ ok: false, error: '不接受這個待整理請求' });
+        return false;
+      }
+      return respondLater(() => withIntakeStorageReply(async () => msg.type === 'ACE_BROWSER_INTAKE_RETRY'
+        ? retryBrowserIntake(msg) : { ok: true, ...intakeCounts(await readIntakeQueue(), msg.root) }), sendResponse);
     case 'ACE_HOST_DEDUPE_CUSTOM':
       return respondLater(() => hostRequest({ cmd: 'dedupe-custom' }, 130000), sendResponse);
     case 'ACE_HOST_EXTRACT_MP3':

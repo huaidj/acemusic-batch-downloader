@@ -508,6 +508,10 @@ const KEY_UNAVAILABLE = 'aceUnavailable';
 .ghost:hover { background: var(--surface-hover); }
 .ghost[hidden] { display: none; }
 .foothint { color: var(--faint); font-size: 10.5px; flex-basis: 100%; margin-top: 2px; }
+.intake-recovery { flex-basis: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; }
+.intake-recovery[hidden] { display: none; }
+.intake-recovery .summary { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.intake-recovery button { flex-shrink: 0; }
 .tidybar { flex-basis: 100%; margin-top: 6px; display: flex; flex-direction: column; gap: 3px; }
 .tidybar[hidden] { display: none; }
 .tidybar .track { height: 4px; border-radius: 999px; background: var(--surface-hover); overflow: hidden; }
@@ -699,6 +703,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     rootInput.addEventListener('change', () => {
       S.rootFolder = N.sanitizeComponent(rootInput.value, 40) || DEFAULT_ROOT;
       rootInput.value = S.rootFolder;
+      renderIntakeRecovery();
+      refreshIntakeRecovery();
       saveSettings();
       updateCounts();
       refreshDownloadIndex(true).then(() => renderSongs());
@@ -784,6 +790,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     const cancelBtn = el('button', { class: 'ghost', type: 'button', 'data-act': 'cancel', text: '停止', hidden: true });
     const toast = el('span', { class: 'toast', 'data-toast': '' });
     const footHint = el('div', { class: 'foothint', 'data-hint': '', text: '檔案存到「下載」資料夾下的根資料夾／歌名子資料夾。' });
+    const intakeSummary = el('span', { class: 'summary', 'data-intake-summary': '', role: 'status' });
+    const intakeRetry = el('button', { type: 'button', 'data-act': 'intake-retry', text: '補整理', title: '核對已下載的檔案，再補上整理結果' });
+    intakeRetry.addEventListener('click', retryIntakeRecovery);
+    const intakeRecovery = el('div', { class: 'intake-recovery', 'data-intake-recovery': '', hidden: true }, [intakeSummary, intakeRetry]);
     const tidyBarFill = el('i');
     const tidyBarText = el('div', { class: 'label', 'data-tidy-label': '', text: '' });
     const tidyBar = el('div', { class: 'tidybar', 'data-tidybar': '', hidden: true }, [
@@ -800,7 +810,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       box.focus(); box.select();
       flash('請按 Ctrl+C 複製已選取的診斷文字');
     });
-    const footer = el('div', { class: 'footer' }, [downloadBtn, cancelBtn, diagnosticsBtn, toast, tidyBar, footHint]);
+    const footer = el('div', { class: 'footer' }, [downloadBtn, cancelBtn, diagnosticsBtn, toast, tidyBar, footHint, intakeRecovery]);
 
     buildPlayer(); // 保留舊偏好資料；實際播放改由獨立視窗負責。
     const openPlayerBtn = el('button', { type: 'button', 'data-act': 'open-player', text: '獨立播放器' });
@@ -867,6 +877,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       showFolderBtn,
       toast,
       footHint,
+      intakeRecovery,
+      intakeSummary,
+      intakeRetry,
       rootInput,
     });
 
@@ -1717,6 +1730,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     if (shouldOpen) placePanel();
     if (shouldOpen) {
       loadSettings().then(() => {
+        renderIntakeRecovery();
+        refreshIntakeRecovery();
         if (!S.loaded && !S.loading) fetchSongs();
         else refreshSongsQuiet();
         maybeAutoExportAgent();
@@ -2018,54 +2033,161 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
   const AUTO_INTAKE_GROUP = 40;
   let autoIntakeSequence = 0;
+  let intakeRecoveryState = null;
+  let intakeRecoveryBusy = '';
+  let intakeRecoverySequence = 0;
+
+  function intakeCount(value) { return Number.isSafeInteger(value) && value >= 0 ? value : 0; }
+
+  function renderIntakeRecovery() {
+    const { intakeRecovery, intakeSummary, intakeRetry } = S.els;
+    if (!intakeRecovery) return;
+    const status = intakeRecoveryState?.root === S.rootFolder ? intakeRecoveryState : {};
+    const { pending = 0, unknown = 0, failed = 0 } = status;
+    const retryable = pending + unknown;
+    intakeRecovery.hidden = !(retryable || failed);
+    intakeRecovery.setAttribute('aria-busy', String(intakeRecoveryBusy === S.rootFolder));
+    intakeRetry.hidden = !retryable;
+    intakeRetry.disabled = !!intakeRecoveryBusy;
+    intakeRetry.textContent = intakeRecoveryBusy === S.rootFolder ? '整理中…' : '補整理';
+    const parts = [pending && `待整理 ${pending}`, unknown && `需確認 ${unknown}`, failed && `無法核對 ${failed}`].filter(Boolean);
+    intakeSummary.textContent = parts.length ? `${status.root} · ${parts.join(' · ')}` : '';
+    intakeSummary.title = failed ? '無法核對的檔案留在下載資料夾。' : '這些檔案已下載，可以補整理。';
+  }
+
+  function updateIntakeRecovery(root, response) {
+    if (root !== S.rootFolder || !['pending', 'unknown', 'failed'].every((key) => Number.isSafeInteger(response?.[key]) && response[key] >= 0)) return;
+    ++intakeRecoverySequence;
+    intakeRecoveryState = { root, pending: response.pending, unknown: response.unknown, failed: response.failed };
+    renderIntakeRecovery();
+  }
+
+  async function refreshIntakeRecovery() {
+    const root = S.rootFolder;
+    const sequence = ++intakeRecoverySequence;
+    try {
+      const response = await sendMessage({ type: 'ACE_BROWSER_INTAKE_STATUS', root });
+      if (sequence === intakeRecoverySequence && response?.ok) updateIntakeRecovery(root, response);
+    } catch (_) { /* Keep the last known state until the queue can be read. */ }
+  }
+
+  function intakeIssue(response) {
+    if (response?.code === 'HOST_UPGRADE_REQUIRED') return '請更新本機整理工具。';
+    if (response?.code === 'LIBRARY_BUSY') return '曲庫正忙，稍後可補整理。';
+    return String(response?.error || '整理結果未確認，下載檔案仍在原處。').slice(0, 120);
+  }
+
+  function countOrganizedFormats(report, formats) {
+    for (const item of report.results || []) {
+      if (item.status !== 'copied') continue;
+      const kind = item.format === 'flac' && item.kind === 'wav' ? 'FLAC' : ({ wav: 'WAV', mp3: 'MP3', stems: '分軌', cover: '封面', midi: 'MIDI', musicxml: 'MusicXML' })[item.kind];
+      if (kind) formats.set(kind, (formats.get(kind) || 0) + 1);
+    }
+  }
+
+  function intakeResultParts(counts, formats) {
+    const parts = [`已整理 ${counts.copied} 個到本機曲庫`];
+    if (formats.size) parts.push([...formats.entries()].map(([kind, count]) => `${kind} ${count}`).join('、'));
+    if (counts.skipped) parts.push(`已存在 ${counts.skipped}`);
+    if (counts.failed) parts.push(`未通過核對 ${counts.failed}`);
+    return parts;
+  }
+
+  async function readBackOrganizedFiles(root) {
+    if (root !== S.rootFolder) return;
+    await refreshDownloadIndex(true);
+    if (root === S.rootFolder && S.songs.length) renderSongs();
+  }
+
+  async function retryIntakeRecovery() {
+    const root = S.rootFolder;
+    if (intakeRecoveryBusy || intakeRecoveryState?.root !== root || !intakeRecoveryState.pending && !intakeRecoveryState.unknown) return;
+    intakeRecoveryBusy = root;
+    renderIntakeRecovery();
+    try {
+      const response = await sendMessage({ type: 'ACE_BROWSER_INTAKE_RETRY', root });
+      updateIntakeRecovery(root, response);
+      if (root !== S.rootFolder) return;
+      const report = response?.data;
+      if (report) {
+        const counts = { copied: intakeCount(report.copied), skipped: intakeCount(report.skipped), failed: intakeCount(report.failed) };
+        const formats = new Map();
+        countOrganizedFormats(report, formats);
+        const parts = intakeResultParts(counts, formats);
+        if (response.error) parts.push(intakeIssue(response));
+        S.els.footHint.textContent = parts.join(' · ');
+        if (counts.copied || counts.skipped) await readBackOrganizedFiles(root).catch(() => {});
+      } else {
+        S.els.footHint.textContent = response?.ok ? '目前沒有需要補整理的檔案。' : intakeIssue(response);
+      }
+    } catch (error) {
+      if (root === S.rootFolder) S.els.footHint.textContent = intakeIssue(error);
+    } finally {
+      intakeRecoveryBusy = '';
+      renderIntakeRecovery();
+      refreshIntakeRecovery();
+    }
+  }
+
   async function organizeCompletedBatch(files, root, unknownCount) {
     const tick = ++autoIntakeSequence;
     const show = (message) => {
-      if (tick === autoIntakeSequence && !S.running && S.els.footHint) S.els.footHint.textContent = message;
+      if (tick === autoIntakeSequence && root === S.rootFolder && !S.running && S.els.footHint) S.els.footHint.textContent = message;
     };
     if (!files.length) {
       show('本批已下載，但瀏覽器沒有回報檔案位置，無法自動整理。');
       return;
     }
-    if (!S.host.ok) {
-      show('下載完成。連不上本機整理工具，檔案留在下載資料夾。');
-      return;
-    }
     show(`正在整理這批 ${files.length} 個已下載檔案…`);
     const counts = { copied: 0, skipped: 0, failed: 0 };
     const formats = new Map();
-    let processed = 0;
     let errorMessage = '';
-    try {
-      while (processed < files.length) {
-        const group = files.slice(processed, processed + AUTO_INTAKE_GROUP);
-        const response = await sendMessage({ type: 'ACE_HOST_BROWSER_INTAKE', root, files: group });
-        const report = response?.data;
-        if (!report || report.received !== group.length) {
-          errorMessage = response?.error || '整理結果未確認，下載檔案仍在原處';
-          break;
-        }
-        for (const key of Object.keys(counts)) counts[key] += Number(report[key]) || 0;
-        for (const item of report.results || []) {
-          if (item.status !== 'copied') continue;
-          const kind = item.format === 'flac' && item.kind === 'wav' ? 'FLAC' : ({ wav: 'WAV', mp3: 'MP3', stems: '分軌', cover: '封面', midi: 'MIDI', musicxml: 'MusicXML' })[item.kind];
-          if (kind) formats.set(kind, (formats.get(kind) || 0) + 1);
-        }
-        processed += group.length;
+    const groups = [];
+    for (let start = 0; start < files.length; start += AUTO_INTAKE_GROUP) groups.push(files.slice(start, start + AUTO_INTAKE_GROUP));
+
+    function readReport(response) {
+      updateIntakeRecovery(root, response);
+      const report = response?.data;
+      if (report) {
+        for (const key of Object.keys(counts)) counts[key] += intakeCount(report[key]);
+        countOrganizedFormats(report, formats);
       }
-    } catch (error) {
-      errorMessage = error?.message || '整理結果未確認，下載檔案仍在原處';
+      if (!response || response.error) errorMessage ||= intakeIssue(response);
     }
-    const parts = [`已整理 ${counts.copied} 個到本機曲庫`];
-    if (formats.size) parts.push([...formats.entries()].map(([kind, count]) => `${kind} ${count}`).join('、'));
-    if (counts.skipped) parts.push(`已存在 ${counts.skipped}`);
-    if (counts.failed) parts.push(`未通過核對 ${counts.failed}`);
+
+    // 先把完整下載批次交給瀏覽器保留，再交本機工具處理。
+    const savedGroups = await Promise.all(groups.map(async (group) => {
+      try {
+        const response = await sendMessage({ type: 'ACE_HOST_BROWSER_INTAKE', root, files: group, enqueueOnly: true });
+        readReport(response);
+        return response && !response.code ? [...new Set(group.map(({ downloadId }) => downloadId))] : [];
+      } catch (error) {
+        errorMessage ||= intakeIssue(error);
+        return [];
+      }
+    }));
+
+    for (const downloadIds of savedGroups) {
+      if (S.runtimeInvalidated) break;
+      if (!downloadIds.length) continue;
+      try {
+        const response = await sendMessage({ type: 'ACE_BROWSER_INTAKE_RETRY', root, pendingOnly: true, downloadIds });
+        readReport(response);
+        if (!response || response.code) break;
+      } catch (error) {
+        errorMessage ||= intakeIssue(error);
+        break;
+      }
+    }
+
+    const parts = intakeResultParts(counts, formats);
     if (unknownCount) parts.push(`缺少下載位置 ${unknownCount}`);
-    if (processed < files.length) parts.push(`結果未確認 ${files.length - processed}`);
     if (errorMessage) parts.push(errorMessage);
     show(parts.join(' · '));
-    DL.record('browser_intake', { phase: 'done', counts: { done: counts.copied, skipped: counts.skipped, failed: counts.failed + unknownCount + files.length - processed, total: files.length + unknownCount } });
-    if (counts.copied || counts.skipped) await refreshDownloadIndex(true).catch(() => {});
+    const confirmed = counts.copied + counts.skipped + counts.failed === files.length;
+    DL.record('browser_intake', { phase: confirmed ? 'done' : 'pending', counts: { done: counts.copied, skipped: counts.skipped, failed: counts.failed + unknownCount, total: files.length + unknownCount } });
+    if (root === S.rootFolder) refreshIntakeRecovery();
+    if (counts.copied || counts.skipped) await readBackOrganizedFiles(root).catch(() => {});
   }
 
   // 重新命名這批：背景跑 CLI named-copy，只回一句摘要；細節進「日誌摘要」。
@@ -3837,6 +3959,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   loadSettings()
     .then(() => {
       syncOptionsToUi();
+      refreshIntakeRecovery();
       startAutoRefresh();
       return Promise.all([loadDownloadState(), loadAutoState(), loadAutoStemsState(), loadRadio(), loadRandomPrefs(), ensureSiteModels()]);
     })
@@ -3856,6 +3979,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     })
     .catch(() => {})
     .finally(startLocalStateSync);
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && Object.hasOwn(changes, 'aceBrowserIntakeQueueV1') && !S.els.panel.hidden) refreshIntakeRecovery();
+  });
   chrome.runtime.onMessage.addListener((message, sender) => {
     if (message?.type === 'ACE_LIBRARY_CHANGED') {
       if (sender?.id && sender.id !== chrome.runtime.id) return;

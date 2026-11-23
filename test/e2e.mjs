@@ -950,11 +950,14 @@ scenario('S24_existing_song_ready_stems_auto_download_persist_and_preserve_versi
       'auto-existing-stems/Rain Loop v2/Rain Loop v2 - Bass.mp3': stem('song-c-auto-v1-bass'),
     };
     const assertScopedHandoff = async (keys) => {
-      await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.acedlTestIntakes || '[]').length === 1);
+      await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.acedlTestIntakeAttempts || '[]').length === 1);
       const [handoff] = await page.evaluate(() => JSON.parse(document.documentElement.dataset.acedlTestIntakes));
+      const [attempt] = await page.evaluate(() => JSON.parse(document.documentElement.dataset.acedlTestIntakeAttempts));
       assertEqual(handoff.root, 'auto-existing-stems', 'S24 交接使用本批目錄');
+      assertEqual(handoff.enqueueOnly, true, 'S24 先保留紀錄才整理');
       assertEqual(handoff.files.map((file) => [file.taskId, file.kind, file.key]).sort(), keys.sort(), 'S24 只整理本批實際下載的分軌');
       assert(handoff.files.every((file) => file.path && file.downloadId >= 0), 'S24 應附完成檔案真實路徑與下載 ID');
+      assertEqual(attempt, { root: handoff.root, pendingOnly: true, downloadIds: handoff.files.map((file) => file.downloadId) }, 'S24 自動整理只處理本批已保留且待整理的檔案');
       assertEqual(Number(await page.evaluate(() => document.documentElement.dataset.acedlTestTidyCalls || 0)), 0, 'S24 自動整理不啟動全庫整理');
     };
     let deadline = Date.now() + 15000;
@@ -1283,6 +1286,51 @@ scenario('S30_prompt_fill_reads_back_and_keeps_draft_when_form_is_missing', asyn
   assertEqual(await q('[data-rand="copy"]').isDisabled(), false, 'S30 複製仍可用');
   assertEqual(await page.evaluate(() => window.__gen), 0, 'S30 絕不能按 Generate');
   await page.reload({ waitUntil: 'domcontentloaded' });
+});
+
+scenario('S31_intake_recovery_preserves_downloaded_files_across_reload', async () => {
+  const root = 'recovery-offline';
+  await freshPanel(page, mock.base);
+  await applyOptions(page, { mp3: true, typeFolders: true, force: true });
+  await setOption(page, 'autoNew', false);
+  await setOption(page, 'autoStems', false);
+  await setOption(page, 'autoOrganize', true);
+  await setRootFolder(page, root);
+  const retry = page.locator('[data-act="intake-retry"]');
+  assert(await retry.isHidden(), 'S31 沒有待整理檔案時收起補整理');
+  await page.locator('[data-act="select-none"]').click();
+  await selectSongs(page, ['song-a']);
+  await clickDownload(page);
+  const download = await waitJobDone(page, 10000);
+  assertEqual(download.counts, { done: 1, failed: 0, skipped: 0, total: 1 }, 'S31 整理工具離線時仍下載完成');
+  await page.waitForFunction(() => /待整理 1/.test(document.getElementById('acedl-host')?.shadowRoot?.querySelector('[data-intake-summary]')?.textContent || ''));
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await openPanel(page);
+  await page.waitForFunction(() => /recovery-offline.*待整理 1/.test(document.getElementById('acedl-host')?.shadowRoot?.querySelector('[data-intake-summary]')?.textContent || ''));
+  const before = snapshotFiles(ROOT);
+  mock.clearLog();
+  await swEval(context, () => {
+    globalThis.__acedlTestIntakeReplays = [];
+    globalThis.__acedlTestNativeReply = (request) => {
+      if (request.cmd !== 'browser-intake') return { ok: true };
+      globalThis.__acedlTestIntakeReplays.push({ root: request.root, files: request.files });
+      const results = request.files.map(({ taskId, kind }, index) => ({ index, taskId, kind, format: 'mp3', status: 'copied' }));
+      return { ok: true, exitCode: 0, data: { ok: true, received: results.length, copied: results.length, skipped: 0, failed: 0, results } };
+    };
+  });
+  try {
+    await retry.click();
+    await page.waitForFunction(() => /已整理 1 個到本機曲庫 · MP3 1/.test(document.getElementById('acedl-host')?.shadowRoot?.querySelector('[data-hint]')?.textContent || ''));
+    assert(await retry.isHidden(), 'S31 整理完成後收起補整理');
+    assertEqual([...snapshotFiles(ROOT)], [...before], 'S31 補整理不重下載或改動原始下載');
+    assertEqual(mock.log.filter((item) => /(?:\/file\?|\/download\?|\.mp3(?:\?|$))/.test(item.path)).length, 0, 'S31 補整理不觸發站點下載');
+    const [handoff] = await swEval(context, () => globalThis.__acedlTestIntakeReplays);
+    assertEqual(handoff.root, root, 'S31 補整理沿用原來的下載目錄');
+    assertEqual(handoff.files.map(({ taskId, kind }) => ({ taskId, kind })), [{ taskId: 'song-a', kind: 'mp3' }], 'S31 只補整理原來的歌曲');
+  } finally {
+    await swEval(context, () => { globalThis.__acedlTestNativeReply = null; });
+  }
 });
 
 scenario('S7_logged_out_shows_login_hint', async () => {

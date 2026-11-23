@@ -68,7 +68,23 @@ export function buildTestExtension({ tmpRoot, port, extraOrigins = [] }) {
   const manifest = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'manifest.json'), 'utf8'));
   // 隔離背景副本也禁止 native 實寫；Chrome 下載 API 仍是真實流程。
   const testBackground = path.join(extDir, 'src', 'background.js');
-  fs.writeFileSync(testBackground, "chrome.runtime.connectNative = () => { throw new Error('Native host disabled in isolated e2e'); };\n" + fs.readFileSync(testBackground, 'utf8'));
+  const testNative = `chrome.runtime.connectNative = () => {
+    if (!globalThis.__acedlTestNativeReply) throw new Error('Native host disabled in isolated e2e');
+    const onMessage = [];
+    const onDisconnect = [];
+    return {
+      onMessage: { addListener: (handler) => onMessage.push(handler) },
+      onDisconnect: { addListener: (handler) => onDisconnect.push(handler) },
+      postMessage(request) {
+        queueMicrotask(() => {
+          const response = globalThis.__acedlTestNativeReply(request);
+          for (const listener of onMessage) listener({ ...response, reqId: request.reqId });
+        });
+      },
+      disconnect() { for (const listener of onDisconnect) listener(); },
+    };
+  };\n`;
+  fs.writeFileSync(testBackground, testNative + fs.readFileSync(testBackground, 'utf8'));
   // A fresh browser profile still discovers system native-host registration.
   // Deny that permission in this test copy too, so nothing can reach the user's real host.
   manifest.permissions = (manifest.permissions || []).filter(permission => permission !== 'nativeMessaging');
@@ -145,16 +161,25 @@ globalThis.__ACEDL_TEST_MODE__ = true;
       setTimeout(() => realSend(msg, ...args), Math.min(2000, Number(flags.acedlTestPingDelayMs)));
       return;
     }
-    if (nativeFixture && (msg.type === 'ACE_AGENT_STATUS' || msg.type.startsWith('ACE_HOST_'))) {
+    if (nativeFixture && (msg.type === 'ACE_AGENT_STATUS' || msg.type.startsWith('ACE_HOST_') || msg.type === 'ACE_BROWSER_INTAKE_RETRY')) {
       const fixture = JSON.parse(flags.acedlTestNative || '{}');
       let reply = { ok: !fixture.offline };
       if (msg.type === 'ACE_HOST_TIDY') flags.acedlTestTidyCalls = String(Number(flags.acedlTestTidyCalls || 0) + 1);
       if (msg.type === 'ACE_HOST_MOVE') flags.acedlTestMoveCalls = String(Number(flags.acedlTestMoveCalls || 0) + 1);
       if (msg.type === 'ACE_HOST_BROWSER_INTAKE') {
         const calls = JSON.parse(flags.acedlTestIntakes || '[]');
-        calls.push({ root: msg.root, files: msg.files });
+        calls.push({ root: msg.root, files: msg.files, enqueueOnly: msg.enqueueOnly });
         flags.acedlTestIntakes = JSON.stringify(calls);
-        reply = { ok: !fixture.offline, data: { ok: !fixture.offline, received: msg.files.length, copied: msg.files.length, skipped: 0, failed: 0 } };
+        reply = { ok: true, pending: msg.files.length, unknown: 0, failed: 0 };
+      }
+      if (msg.type === 'ACE_BROWSER_INTAKE_RETRY') {
+        const attempts = JSON.parse(flags.acedlTestIntakeAttempts || '[]');
+        attempts.push({ root: msg.root, pendingOnly: msg.pendingOnly, downloadIds: msg.downloadIds });
+        flags.acedlTestIntakeAttempts = JSON.stringify(attempts);
+        const items = JSON.parse(flags.acedlTestIntakes || '[]').filter((call) => call.root === msg.root).flatMap((call) => call.files);
+        const selected = items.filter((file) => msg.downloadIds?.includes(file.downloadId));
+        const results = selected.map((file, index) => ({ index, kind: file.kind, status: 'copied' }));
+        reply = { ok: !fixture.offline, pending: 0, unknown: 0, failed: 0, data: { ok: !fixture.offline, received: results.length, copied: results.length, skipped: 0, failed: 0, results } };
       }
       if (msg.type === 'ACE_AGENT_STATUS') reply = { ok: true, host: { ok: !fixture.offline, downloadsRoot: fixture.root || '' } };
       else if (msg.type === 'ACE_HOST_LIST') {
