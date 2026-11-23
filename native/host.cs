@@ -12,7 +12,7 @@ using System.Web.Script.Serialization;
 
 internal static class Program
 {
-    private const string VERSION = "1.2.3";
+    private const string VERSION = "1.2.4";
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
     private static readonly string DownloadsRoot =
         Path.GetFullPath(Environment.GetEnvironmentVariable("ACE_DOWNLOAD_DIR") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"));
@@ -579,10 +579,10 @@ internal static class Program
         if (request.TryGetValue("root", out root)) payload["root"] = root;
         string input = Json.Serialize(payload);
         if (Encoding.UTF8.GetByteCount(input) > 512 * 1024) return Error("單次整理清單超過上限");
-        return RunCli("browser-intake --json", 180000, "本批下載整理", input);
+        return RunCli("browser-intake --json", 180000, "本批下載整理", input, true);
     }
 
-    private static Dictionary<string, object> RunCli(string arguments, int timeoutMs, string label, string input = null)
+    private static Dictionary<string, object> RunCli(string arguments, int timeoutMs, string label, string input = null, bool backgroundPriority = false)
     {
         string node = FindNode();
         if (node == null) return Error("找不到 node.exe，CLI 需要 Node.js");
@@ -602,6 +602,12 @@ internal static class Program
         {
             using (Process proc = Process.Start(psi))
             {
+                if (backgroundPriority)
+                {
+                    try { proc.PriorityClass = ProcessPriorityClass.BelowNormal; }
+                    catch (InvalidOperationException) { }
+                    catch (System.ComponentModel.Win32Exception) { }
+                }
                 var stdoutTask = proc.StandardOutput.ReadToEndAsync();
                 var stderrTask = proc.StandardError.ReadToEndAsync();
                 if (input != null)
