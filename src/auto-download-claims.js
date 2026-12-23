@@ -65,8 +65,12 @@ const AceAutoDownloadClaims = (() => {
       const stem = asset.kind === 'stems';
       const identity = JSON.stringify([asset.taskId, asset.kind, stem ? asset.trackId : '']);
       const fingerprint = stem ? asset.fingerprint : asset.kind;
-      const previous = state[identity] ?? [];
-      if (!Array.isArray(previous) || !previous.every(validFingerprint)) throw new Error('自動下載檔案紀錄格式不正確');
+      // A present receipt must contain at least one revision. Never replay ambiguous state.
+      const known = Object.hasOwn(state, identity);
+      const previous = known ? state[identity] : [];
+      if (known && (!Array.isArray(previous) || !previous.length || !previous.every(validFingerprint))) {
+        throw new Error('自動下載檔案紀錄格式不正確');
+      }
       if (previous.includes(fingerprint)) return false;
       state[identity] = [...previous, fingerprint];
       indexes.push(index);

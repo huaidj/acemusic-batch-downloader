@@ -1,6 +1,6 @@
 # 項目介紹：ACE Music 批量下載器（完整功能）
 
-> 這份文件是**功能總覽**（介紹所有能力）；現行狀態與維護事實請看 [SSOT.md](SSOT.md)。
+> 這份文件是**功能總覽**（介紹所有能力），對應 **v1.10.7（2026-12-23）**；版本與測試事實請看 [CHANGELOG.md](../CHANGELOG.md) 與 [README](../README.md)。
 > 英文摘要見文末 [English summary](#english-summary)。
 
 ---
@@ -216,10 +216,18 @@ Hub 在跑時自動走 Hub；讀取可本地回落；**寫入不重送**（提�
 ## 15. 本機工具（選用）
 
 - `native\install-host.ps1`：native messaging host（C#），負責改名／搬檔／叫用 CLI。
+- `native\install-versioned.ps1`：把新版安裝到自己的版本目錄，保留舊版程序與共用曲庫狀態給進行中的工作；`native\install-update.ps1` 另支援 `-SkipHub`。
 - `scripts\install-autostart.ps1 [-DryRun|-Uninstall]`：開機自動啟動 Hub＋watcher（Windows 工作排程）。
 - `更新本機工具.cmd`：從完整包同步 Hub／Native／播放器（先備份並驗證雜湊，不強停下載）。
 
-## 16. 效能（v1.10.1 實測）
+## 15.1 版本 1.10.7 更新摘要（2026-12-23）
+
+- **1.10.3–1.10.5（瀏覽器本機入庫）**：下載完成後依 Chrome 回報的實際路徑整理本批；面板保留已下載未整理的檔案，重開分頁／瀏覽器後可用「補整理」；本機工具重連或曲庫空出後自動補整理可核對的下載，忙碌時延長重試、可暫停。
+- **1.10.6**：同一檔案同時多請求或重啟 Chrome 時核對已有下載、多分頁只派發一次；版本化 worker 入口修正未封裝升級沿用舊背景程式的問題；保留大曲庫下載紀錄；自動下載先保存排程、結果未知待核對。
+- **1.10.7**：已有但損壞（`null`、空陣列、指紋無效）的自動下載回執整批阻止派發；自動任務丟失回覆時不再重送下載命令（手動重試、強制覆蓋、分軌修訂不變）。
+- 目前驗證：單元 **603/603**、隔離 Chromium e2e **36/36**（本地 mock 站、無登入；2026-12-23）。
+
+## 16. 效能（v1.10.1 實測）與目前測試
 
 | 項目 | 數字 |
 | --- | --- |
@@ -227,7 +235,8 @@ Hub 在跑時自動走 Hub；讀取可本地回落；**寫入不重送**（提�
 | Hub `/library` 首次 / 重複 | 593 ms / **9–35 ms** |
 | Hub `/download-index` | 35–85 ms（4 秒快取內） |
 | Hub 熱路徑（overview／locate／list） | 1.2 ms ／ 2.7 ms ／ 0.5 ms（p50，面板文件數據） |
-| 測試 | 單元 563/563、e2e 31/31 |
+| 測試（v1.10.1 當時） | 單元 563/563、e2e 31/31 |
+| 測試（v1.10.7 目前） | 單元 **603/603**、隔離 Chromium e2e **36/36**（2026-12-23） |
 
 ## 17. 隱私與授權
 
@@ -256,6 +265,8 @@ Hub 在跑時自動走 Hub；讀取可本地回落；**寫入不重送**（提�
 
 **Hub**: `127.0.0.1:8788`, read APIs, SSE events, long-poll wait, async jobs, single writer, short-lived cache from v1.10.1.
 
-**Performance (v1.10.1)**: `status --json` 190–250 ms; `/library` 593 ms first, 9–35 ms cached; tests 563/563 unit, 31/31 e2e.
+**Performance (v1.10.1)**: `status --json` 190–250 ms; `/library` 593 ms first, 9–35 ms cached; tests 563/563 unit, 31/31 e2e at the time.
+
+**v1.10.7 (2026-12-23)**: cumulative 1.10.3–1.10.7 adds browser-intake recovery, auto-download receipt safety and a versioned worker entry; current tests are **603/603** unit and **36/36** isolated Chromium e2e (mock site, no sign-in).
 
 **Privacy**: runs only on acemusic.ai, no third-party servers, local-only state. MIT licensed, unofficial.

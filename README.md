@@ -1,6 +1,6 @@
 # ACE Music 批量下載器 · ACE Music Batch Downloader
 
-[中文](#中文) ｜ [English](#english)
+[简体中文](README.zh-CN.md) ｜ [繁體中文](#中文) ｜ [English](#english)
 
 把 [acemusic.ai](https://acemusic.ai/create/) 歌曲庫的歌**一次下載完**：分軌（stems）、MIDI、MusicXML、MP3、WAV、封面，自動改名與分類；同時提供 **CLI / MCP / 常駐 Hub** 給 agent 使用。
 
@@ -18,6 +18,31 @@ Chrome extension for batch-downloading your own [acemusic.ai](https://acemusic.a
 ### 這是什麼
 
 在 ACE Music 的 Create 頁面（`https://acemusic.ai/create/`）右下角加入「批量下載」面板；勾選要的檔案類型後，一鍵下載整首或全部歌曲，並依類型改名分資料夾。另外提供三種給自動化／agent 的接入方式。
+
+### 畫面
+
+隔離 mock 站的實際截圖（合成歌名如 Neon Drive／Paper Sky，不含個人資料；拍攝於 2026-11，面板細節可能與 1.10.7 略有差異）：
+
+![批量下載面板（隔離 mock 站截圖）](docs/images/panel-download.png)
+
+![整理完成狀態（隔離 mock 站截圖）](docs/images/panel-tidy-result.png)
+
+### 架構
+
+```mermaid
+flowchart LR
+  Site["acemusic.ai/create"] --> Panel["面板 content.js"]
+  Panel -->|chrome.downloads| Worker["service worker<br/>worker-1.10.7.js → background.js"]
+  Worker -->|native messaging| Host["native host（host.cs）"]
+  Host -->|browser-intake| Intake["agent/lib/browser-intake.mjs"]
+  Intake --> Library["下載目錄 ai音樂/ + 本機索引"]
+  CLI["agent/cli.mjs"] --> Hub["Hub 127.0.0.1:8788"]
+  MCP["agent/mcp.mjs · stdio"] --> Hub
+  Hub --> Library
+  Panel -.->|創作中樞／播放器（選用）| Hub
+```
+
+資料流示意；端點、CLI 與 Hub 細節見 [docs/PROJECT.md](docs/PROJECT.md) 與 [agent/HUB.md](agent/HUB.md)。
 
 ### 三種接入方式
 
@@ -43,15 +68,19 @@ Chrome extension for batch-downloading your own [acemusic.ai](https://acemusic.a
 - **命名爐（預設顯示）**：面板「維護 → 命名爐」，同首的分軌／版本共用一個名字，可直接套用改名並重建索引
 - **HuaiDJ 創作中樞**：音樂意圖、版本化詞典、提示詞編譯、有限授權生成、產物回收與人評（`music_*`、`ace_create_*`；預設不提交付費生成）
 
-### 最新版本 v1.10.2（商店包修正）
+### 最新版本 v1.10.7（自動下載回執安全與瀏覽器本機入庫）
 
-- `npm run pack` 的 store zip 現在會剝掉 manifest 的 `key`（Chrome Web Store 不接受含 `key` 的清單）；完整包保留固定 ID。
+自 v1.10.2 起的累計更新（1.10.3–1.10.7）：
 
-### v1.10.1（啟動與 Hub 快取優化）
+- **1.10.3–1.10.5**：下載完成後依 Chrome 回報的實際路徑整理本批，WAV／FLAC 分開存放、同名異內容各自保留；面板保留已下載未整理的檔案，重開分頁或瀏覽器後可用「補整理」重新核對；本機工具重連或曲庫空出後自動補整理可核對的下載，忙碌時延長重試間隔、一次小批，面板顯示下次嘗試時間並可暫停。
+- **1.10.6**：同一檔案同時多請求或重啟 Chrome 時核對已有下載，多分頁同歌／分軌只派發一次；修正未封裝升級後沿用舊背景 worker 的問題（版本化 worker 入口），保留大曲庫下載紀錄；自動下載先保存排程，結果未知保留待核對。
+- **1.10.7**：已有但損壞（`null`、空陣列或指紋無效）的自動下載回執會整批阻止派發，不再當成「沒有紀錄」；自動任務遺失回覆時不再重送下載命令；手動普通重試、強制覆蓋與分軌修訂維持原行為。
+- 測試：單元 **603/603**、隔離 Chromium e2e **36/36**（本地 mock 站、無登入；見 [docs/PROJECT.md](docs/PROJECT.md)）。
 
-- **CLI 啟動更快**：`create`／`music` 兩份大契約改為按需載入，一般命令（status／library／download／doctor…）不再付啟動成本；實測 `status --json` 由約 290 ms 降到 **190–250 ms**
-- **Hub 短效快取**：`/library`、`/download-index` 4 秒內重複請求直接回上次結果；面板輪詢由每次 300–600 ms 降到 **9–35 ms**。任何 POST 或新事件立即清快取
-- 測試：單元 **563/563**、e2e **31/31**
+### 較早版本
+
+- **v1.10.2（商店包修正）**：`npm run pack` 的 store zip 會剝掉 manifest 的 `key`（與 `update_url`）；完整包保留固定 ID。
+- **v1.10.1（啟動與 Hub 快取優化）**：`create`／`music` 大契約改按需載入，`status --json` 約 290 ms → **190–250 ms**；Hub `/library`、`/download-index` 4 秒短效快取，面板輪詢 300–600 ms → **9–35 ms**（當時單元 563/563、e2e 31/31）。
 
 完整版本紀錄：[CHANGELOG.md](CHANGELOG.md)。
 
@@ -130,6 +159,7 @@ src/planner.js     下載清單純函式
 src/content.js     面板 UI／站點 API／排程
 naming/            命名爐頁面
 src/background.js  service worker（chrome.downloads）
+src/worker-1.10.7.js  版本化 service worker 入口（importScripts background.js）
 agent/             CLI／MCP／Hub／watcher／音訊分析
 native/            native messaging host（C#，選用）
 test/              單元測試＋Playwright e2e（mock 站）
@@ -160,6 +190,31 @@ npm run pack                 # 產生 dist/ store 與完整包
 
 A Chrome/Edge extension that adds a **batch download** panel to [acemusic.ai](https://acemusic.ai/create/): pick your own songs, choose file types, and download everything — then auto-rename and organize. Three ways to use it: the browser panel, an **MCP server** (local stdio, plus the official remote MCP as a fallback), and a **CLI + local Hub** for agents and scripts.
 
+### Screenshots
+
+Actual screenshots from the isolated mock site (synthetic song names such as Neon Drive / Paper Sky; no personal data; captured 2026-11, panel details may differ slightly from 1.10.7):
+
+![Batch download panel (isolated mock-site screenshot)](docs/images/panel-download.png)
+
+![Tidy result state (isolated mock-site screenshot)](docs/images/panel-tidy-result.png)
+
+### Architecture
+
+```mermaid
+flowchart LR
+  Site["acemusic.ai/create"] --> Panel["panel content.js"]
+  Panel -->|chrome.downloads| Worker["service worker<br/>worker-1.10.7.js → background.js"]
+  Worker -->|native messaging| Host["native host (host.cs)"]
+  Host -->|browser-intake| Intake["agent/lib/browser-intake.mjs"]
+  Intake --> Library["download dir ai音樂/ + local index"]
+  CLI["agent/cli.mjs"] --> Hub["Hub 127.0.0.1:8788"]
+  MCP["agent/mcp.mjs · stdio"] --> Hub
+  Hub --> Library
+  Panel -.->|creation hub / player (optional)| Hub
+```
+
+Data-flow sketch; endpoints, CLI and Hub details are in [docs/PROJECT.md](docs/PROJECT.md) and [agent/HUB.md](agent/HUB.md).
+
 ### Three ways to use it
 
 | Way | Entry point | Best for |
@@ -184,15 +239,19 @@ A Chrome/Edge extension that adds a **batch download** panel to [acemusic.ai](ht
 - **Naming furnace**: bilingual naming device; variants of the same song share one name, apply-rename rebuilds the local index
 - **HuaiDJ creation hub**: music intent, versioned dictionary, prompt compilation, bounded generation, artifact recovery and human feedback (`music_*`, `ace_create_*`; paid generation is never submitted by default)
 
-### Latest: v1.10.2 (store package fix)
+### Latest: v1.10.7 (auto-download receipt safety & browser intake recovery)
 
-- The store zip produced by `npm run pack` now strips the manifest `key` (the Chrome Web Store rejects manifests containing it); the full package keeps the fixed ID.
+Cumulative changes since v1.10.2 (1.10.3–1.10.7):
 
-### v1.10.1 (startup + Hub cache)
+- **1.10.3–1.10.5**: organize each batch by the actual Chrome-reported paths (WAV/FLAC separate, same-name/different-content takes preserved); retain downloaded-but-not-yet-organized files so "Recheck" can verify them after reopening a tab or the browser; when the local tool reconnects or the library is free, automatically recover verifiable pending files with backoff, small batches, a visible next-attempt time and a pause switch.
+- **1.10.6**: reuse existing downloads for concurrent requests or a Chrome restart and dispatch a given song/stem revision once; the versioned worker entry fixes unpacked upgrades still running the old background worker, and large-library receipts are retained; an automatic job must persist its schedule first and unknown outcomes remain pending review.
+- **1.10.7**: a present but corrupted auto-download receipt (`null`, empty array or invalid fingerprint) now blocks the whole claim instead of being treated as "no record"; an automatic job no longer resends a file command after a lost reply; normal manual retry, force overwrite and revised stems keep their prior behavior.
+- Tests: **603/603** unit, **36/36** isolated Chromium e2e (local mock site, no sign-in; see [docs/PROJECT.md](docs/PROJECT.md)).
 
-- **Faster CLI startup**: the large Create/Music contracts are now imported on demand; `status --json` dropped from ~290 ms to **190–250 ms**
-- **Hub short-lived cache**: `/library` and `/download-index` reuse a result for 4 seconds; repeated panel polling went from 300–600 ms to **9–35 ms**. Any POST or new event invalidates immediately
-- Tests: **563/563** unit, **31/31** e2e
+### Earlier releases
+
+- **v1.10.2 (store package fix)**: the store zip from `npm run pack` strips `key` (and `update_url`); the full package keeps the fixed ID.
+- **v1.10.1 (startup + Hub cache)**: Create/Music contracts load on demand (`status --json` ~290 ms → **190–250 ms**); `/library` and `/download-index` cache for 4 seconds and panel polling dropped from 300–600 ms to **9–35 ms** (563/563 unit, 31/31 e2e at the time).
 
 Full history: [CHANGELOG.md](CHANGELOG.md).
 
@@ -271,6 +330,7 @@ src/planner.js     download plan pure functions
 src/content.js     panel UI / site API / scheduling
 naming/            naming furnace page
 src/background.js  service worker (chrome.downloads)
+src/worker-1.10.7.js  versioned service worker entry (importScripts background.js)
 agent/             CLI / MCP / Hub / watcher / audio analysis
 native/            native messaging host (C#, optional)
 test/              unit tests + Playwright e2e (mock site)

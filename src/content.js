@@ -3556,7 +3556,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
    * ------------------------------------------------------------------ */
   async function attemptDownload(url, filename, timeoutMs = 200000, job = S.activeJob, revisedStem = false) {
     const conflictAction = job?.force ? 'overwrite' : 'uniquify';
-    const canRetry = conflictAction !== 'overwrite' && !revisedStem && !/^(data|blob):/i.test(url);
+    // A lost reply can follow a successful dispatch. Keep the automatic receipt for review.
+    const canRetry = !job?.auto && conflictAction !== 'overwrite' && !revisedStem && !/^(data|blob):/i.test(url);
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
         assertJobActive(job);

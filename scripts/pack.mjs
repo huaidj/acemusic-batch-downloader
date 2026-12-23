@@ -20,7 +20,7 @@ const STORE_ITEMS = ['manifest.json', 'src', 'icons', 'naming'];
 const FULL_ITEMS = [
   'manifest.json', 'src', 'icons', 'naming', 'agent', 'native', 'mixdesk', 'player', 'docs',
   'design', 'scripts/repair-wavs.mjs',
-  'README.md', 'CHANGELOG.md', 'LICENSE', 'PRIVACY.md', 'CHROMEWEBSTORE.md', 'RELEASING.md', 'package.json', '更新本機工具.cmd',
+  'README.md', 'README.zh-CN.md', 'CHANGELOG.md', 'LICENSE', 'PRIVACY.md', 'CHROMEWEBSTORE.md', 'RELEASING.md', 'package.json', '更新本機工具.cmd',
 ];
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.loopx', '.pack', 'player-state', 'organize-backups', 'metadata-backups']);
 const PRIVATE_FILE = /^(?:\.env(?:\..*)?|session\.json|history\.json|agent-state\.json|verified-audio\.json|browser-download-state\.json|download-log\.json|page-.*\.json|host-build\.json)$/i;
