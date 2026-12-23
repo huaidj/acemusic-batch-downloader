@@ -11,7 +11,7 @@ import {
   TMP,
   ARTIFACTS,
   PROJECT_ROOT,
-  chromium,
+  CHROMIUM_EXECUTABLE,
   ensureCleanDir,
   buildTestExtension,
   prepareProfile,
@@ -112,6 +112,7 @@ const results = {
   finalStorage: {},
   pageErrors: [],
   consoleErrors: [],
+  claimFixtures: [],
 };
 // 這些情境會刻意觸發網路錯誤（未登入 401 / 注入 500），browser console 的
 // "Failed to load resource" 屬預期，不算擴充功能失敗；其他情境一律算。
@@ -201,7 +202,7 @@ scenario('S0_manifest_hooks_and_songlist', async () => {
   const manifest = await readLoadedManifest(context);
   results.manifest = manifest;
   assertEqual(manifest.mv, 3, 'manifest_version');
-  assertEqual(manifest.background && manifest.background.service_worker, 'src/background.js', 'background.service_worker');
+  assertEqual(manifest.background?.service_worker, `src/worker-${manifest.version}.js`, 'background.service_worker');
   assert(manifest.background.type === undefined, 'background 不應有 "type":"module"（classic SW）');
   assert(manifest.permissions.includes('downloads') && manifest.permissions.includes('storage'), 'permissions 需含 downloads/storage');
   assert(manifest.hostPermissions.includes('https://acemusic.ai/*'), 'host_permissions 需含 acemusic.ai');
@@ -640,6 +641,42 @@ scenario('S15_auto_download_new_song', async () => {
   assertEqual(relFiles(ROOT, 'auto-test').filter((r) => !r.startsWith('Live Two/')), [], 'S15 只自動下載新歌');
   await setOption(page, 'autoNew', false);
   mock.removeSong('song-live2');
+});
+
+scenario('S33_auto_download_waits_for_persisted_schedule', async () => {
+  const quotaKey = 'acedlTestQuotaFiller';
+  const blockedId = 'song-quota-blocked';
+  const refreshId = 'song-quota-refresh';
+  await freshPanel(page, mock.base);
+  await applyOptions(page, { stems: true });
+  await setRootFolder(page, 'auto-quota-test');
+  await setOption(page, 'autoNewScores', false);
+  await setOption(page, 'autoNew', true);
+  try {
+    await swEval(context, async (key) => {
+      const local = chrome.storage.local;
+      const remaining = local.QUOTA_BYTES - await local.getBytesInUse();
+      await local.set({ [key]: 'x'.repeat(remaining - key.length - 2) });
+    }, quotaKey);
+    mock.clearLog();
+    mock.addSong(liveSong(blockedId, 'Quota Blocked', ['vocal']));
+    await page.waitForFunction((id) => document.getElementById('acedl-host')?.shadowRoot.querySelector(`[data-song-id="${id}"]`), blockedId);
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    assertEqual(mock.log.filter(({ path }) => path.startsWith(`/data/stems/${blockedId}`)).length, 0, '儲存失敗時不能派發自動下載');
+
+    await swEval(context, (key) => chrome.storage.local.remove(key), quotaKey);
+    mock.addSong(liveSong(refreshId, 'Quota Refresh', ['drums']));
+    const expected = { 'auto-quota-test/Quota Blocked/Quota Blocked - Vocals.mp3': stem(`${blockedId}-vocal`) };
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline && checkFileMap(ROOT, expected, 'S33').length) await new Promise((resolve) => setTimeout(resolve, 120));
+    assertFileMap(ROOT, expected, 'S33 儲存恢復後可以補排');
+    await waitJobDone(page, 12000);
+  } finally {
+    await swEval(context, (key) => chrome.storage.local.remove(key), quotaKey);
+    await setOption(page, 'autoNew', false);
+    mock.removeSong(blockedId);
+    mock.removeSong(refreshId);
+  }
 });
 
 scenario('S16_drag_and_opacity', async () => {
@@ -1355,6 +1392,244 @@ scenario('S31_intake_recovery_preserves_downloaded_files_across_reload', async (
   }
 });
 
+// A separate profile lets the regression reload the entire browser without disrupting the suite.
+async function openAutoClaimFixture(name, storage) {
+  await page.goto('about:blank');
+  const tmpRoot = path.join(TMP, 'e2e', name);
+  const profileDir = path.join(tmpRoot, 'profile');
+  const downloadsDir = path.join(tmpRoot, 'downloads');
+  const { extDir } = buildTestExtension({ tmpRoot, port: mock.port });
+  prepareProfile({ profileDir, downloadDir: downloadsDir });
+  const launch = async () => {
+    const launched = await launchExtensionContext({ profileDir, extDir, downloadsDir });
+    for (const tab of launched.context.pages()) monitorPageErrors(tab);
+    launched.context.on('page', monitorPageErrors);
+    return launched;
+  };
+  let browser = await launch();
+  await swEval(browser.context, (value) => chrome.storage.local.set(value), storage);
+  return {
+    downloadsDir,
+    get context() { return browser.context; },
+    async restart() { await browser.context.close(); browser = await launch(); },
+    async close() {
+      try {
+        const items = await swEval(browser.context, () => chrome.downloads.search({}));
+        const outside = items.filter(({ filename }) => {
+          if (!filename) return false;
+          const relative = path.relative(downloadsDir, filename);
+          return path.isAbsolute(relative) || relative.split(path.sep)[0] === '..';
+        });
+        results.claimFixtures.push({
+          name,
+          downloadDir: downloadsDir,
+          files: relFiles(downloadsDir),
+          downloads: items.map(({ filename, state, fileSize }) => ({ filename, state, fileSize })),
+          outsideDownloadDir: outside.length,
+        });
+        assertEqual(outside.length, 0, name + ' must stay inside its isolated download directory');
+      } finally {
+        await browser.context.close();
+      }
+    },
+  };
+}
+
+function autoClaimOptions(options) {
+  return {
+    rootFolder: 'claims',
+    options: {
+      ...Object.fromEntries(ALL_OPTION_KEYS.map((key) => [key, false])),
+      autoNew: false,
+      autoNewScores: false,
+      autoRefresh: true,
+      autoStems: false,
+      autoOrganize: false,
+      ...options,
+    },
+  };
+}
+
+async function waitForClaimEvidence(predicate, label, timeout = 12000) {
+  const deadline = Date.now() + timeout;
+  while (!await predicate()) {
+    if (Date.now() >= deadline) throw new AssertionError(label);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+async function readAutoClaimReplies(tabs) {
+  return (await Promise.all(tabs.map((tab) => tab.evaluate(
+    () => JSON.parse(document.documentElement.dataset.acedlTestAutoClaims || '[]'),
+  )))).flat();
+}
+
+const claimFile = (id, title) => [
+  'claims/' + title + '/' + title + '.mp3',
+  mockData('/data/mock/' + id + '.mp3'),
+];
+
+scenario('S34_auto_claims_remain_after_500_refresh_and_browser_restart', async () => {
+  const since = Date.now() - 60000;
+  const done = Object.fromEntries(Array.from({ length: 505 }, (_, i) => [
+    'song-prior-claim-' + i,
+    { at: since + i + 1, stems: '|[]' },
+  ]));
+  const fixture = await openAutoClaimFixture('claims-history', {
+    aceSettings: autoClaimOptions({ autoNew: true, mp3: true }),
+    aceAutoNew: { since, done },
+  });
+  const oldest = ['song-prior-claim-0', 'Previously Claimed'];
+  const fresh = [
+    ['song-claim-fresh-start', 'Fresh Start'],
+    ['song-claim-fresh-refresh', 'Fresh Refresh'],
+    ['song-claim-fresh-restart', 'Fresh Restart'],
+  ];
+  const expected = {};
+  const addClaim = ([id, title]) => {
+    mock.addSong(liveSong(id, title, null));
+    const [name, payload] = claimFile(id, title);
+    expected[name] = payload;
+  };
+  const checkSettled = async (p) => {
+    await waitJobDone(p, 12000);
+    assertFileMap(fixture.downloadsDir, expected, 'S34 only fresh songs downloaded');
+    assertEqual(relFiles(fixture.downloadsDir), Object.keys(expected).sort(), 'S34 preserved file inventory');
+    const saved = (await readStorage(fixture.context)).aceAutoNew.done;
+    assert(Object.keys(done).every((id) => saved[id]?.stems === done[id].stems), 'S34 must preserve every imported claim, including the oldest');
+    assertEqual(Object.keys(saved).length, 505 + Object.keys(expected).length, 'S34 persisted claim count');
+  };
+  try {
+    mock.clearLog();
+    mock.addSong(liveSong(...oldest, null));
+    addClaim(fresh[0]);
+    let tab = fixture.context.pages()[0];
+    await freshPanel(tab, mock.base, 7);
+    await checkSettled(tab);
+
+    await tab.reload({ waitUntil: 'domcontentloaded' });
+    await openPanel(tab);
+    await waitSongsLoaded(tab, 7);
+    addClaim(fresh[1]);
+    await panelHasSong(tab, fresh[1][0]);
+    await checkSettled(tab);
+
+    await fixture.restart();
+    tab = fixture.context.pages()[0];
+    await freshPanel(tab, mock.base, 8);
+    addClaim(fresh[2]);
+    await panelHasSong(tab, fresh[2][0]);
+    await checkSettled(tab);
+    assertEqual(mock.requestCount('/data/mock/' + oldest[0] + '.mp3'), 0, 'S34 previous claim must not produce a transfer');
+    assertEqual(fresh.map(([id]) => mock.requestCount('/data/mock/' + id + '.mp3')), [1, 1, 1], 'S34 each fresh claim transfers exactly once');
+  } finally {
+    await fixture.close();
+    for (const [id] of [oldest, ...fresh]) mock.removeSong(id);
+  }
+});
+
+scenario('S35_auto_claims_serialize_two_tabs_before_notation_post', async () => {
+  const id = 'song-two-tab-score';
+  const fixture = await openAutoClaimFixture('claims-two-tab', {
+    aceSettings: autoClaimOptions({ autoNew: true, autoNewScores: true, midi: true }),
+    aceAutoNew: { since: Date.now() - 60000, done: {} },
+  });
+  try {
+    const tabs = [fixture.context.pages()[0], await fixture.context.newPage()];
+    await Promise.all(tabs.map((tab) => freshPanel(tab, mock.base)));
+    await waitForClaimEvidence(() => mock.sseClientCount() === 2, 'S35 both tabs must be subscribed before racing');
+    await Promise.all(tabs.map((tab) => tab.evaluate(() => {
+      document.documentElement.dataset.acedlTestPingDelayMs = '650';
+    })));
+    mock.clearLog();
+    mock.addSong(liveSong(id, 'Concurrent Claim', ['drums']));
+    await Promise.all(tabs.map((tab) => panelHasSong(tab, id)));
+    const expected = { 'claims/Concurrent Claim/Concurrent Claim - MIDI.mid': mockData('/data/mock/' + id + '-full.mid') };
+    await waitForClaimEvidence(() => checkFileMap(fixture.downloadsDir, expected, 'S35').length === 0, 'S35 one tab must finish the mock notation transfer');
+    const posts = () => mock.log.filter((entry) => entry.method === 'POST' && entry.path === '/api/songs/' + id + '/download').length;
+    await waitForClaimEvidence(async () => (await readAutoClaimReplies(tabs)).length >= 2, 'S35 both tabs must reach the background claim gate');
+    const claims = await readAutoClaimReplies(tabs);
+    results.s35Claims = { claims, notationPosts: posts() };
+    assertEqual(claims.map(({ ok, tasks, assets }) => [ok, tasks, assets]).sort(), [[true, 0, 0], [true, 1, 1]], 'S35 only one tab may claim the task and notation asset');
+    assertEqual(posts(), 1, 'S35 only one notation request may be sent');
+    assertEqual(mock.requestCount('/data/mock/' + id + '-full.mid'), 1, 'S35 only one notation file may transfer');
+
+    await Promise.all(tabs.map(async (tab) => {
+      await tab.reload({ waitUntil: 'domcontentloaded' });
+      await openPanel(tab);
+      await panelHasSong(tab, id);
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    assertEqual(posts(), 1, 'S35 replay after refresh may not submit another notation request');
+    assertEqual(relFiles(fixture.downloadsDir), Object.keys(expected), 'S35 one physical notation file remains');
+  } finally {
+    await fixture.close();
+    mock.removeSong(id);
+  }
+});
+
+scenario('S36_auto_stem_claims_serialize_revisions_and_block_stale_replay', async () => {
+  const id = 'song-two-tab-stems';
+  const sources = ['stem-claims-first', 'stem-claims-second'];
+  const paths = sources.map((name) => '/data/stems/' + name + '.mp3');
+  const fixture = await openAutoClaimFixture('claims-stem-revisions', {
+    aceSettings: autoClaimOptions({ autoStems: true }),
+  });
+  const revision = (i) => ({
+    '2': {
+      status: 'done',
+      version: String(i + 1),
+      tracks: [{ ...track('stem-same-id', 'vocal'), local_audio: paths[i] }],
+    },
+  });
+  const hasStem = (index) => listFiles(fixture.downloadsDir)
+    .filter(({ rel }) => rel.endsWith('.mp3'))
+    .some(({ abs }) => {
+      try { return fs.readFileSync(abs).equals(stem(sources[index])); } catch { return false; }
+    });
+  const transfers = () => paths.map((url) => mock.log.filter(({ path }) => path === url || path.startsWith(url + '?')).length);
+  try {
+    mock.addSong({ ...liveSong(id, 'Stem Claims', null), created_at: '2025-01-01T00:00:00Z' });
+    const tabs = [fixture.context.pages()[0], await fixture.context.newPage()];
+    await Promise.all(tabs.map((tab) => freshPanel(tab, mock.base, 6)));
+    await waitForClaimEvidence(() => mock.sseClientCount() === 2, 'S36 both tabs must subscribe from the original view');
+    await waitForClaimEvidence(async () => !!(await readStorage(fixture.context)).aceAutoStemsV1?.observed?.[id], 'S36 baseline must be persisted');
+    await Promise.all(tabs.map((tab) => tab.evaluate(() => {
+      document.documentElement.dataset.acedlTestPingDelayMs = '650';
+    })));
+    mock.clearLog();
+    mock.updateSong(id, { stems: revision(0) });
+    await waitForClaimEvidence(() => hasStem(0), 'S36 first ready revision must produce a real mock file');
+    await waitForClaimEvidence(async () => !(await readStorage(fixture.context)).aceAutoStemsV1?.pending?.[id], 'S36 first revision should settle');
+    await waitForClaimEvidence(async () => (await readAutoClaimReplies(tabs)).length >= 2, 'S36 both tabs must finish the first claim');
+    assertEqual(transfers(), [1, 0], 'S36 two tabs may fetch the same ready revision only once');
+
+    mock.updateSong(id, { stems: revision(1) });
+    await waitForClaimEvidence(() => hasStem(1), 'S36 a genuine second revision with the same track ID must download');
+    await waitForClaimEvidence(async () => !(await readStorage(fixture.context)).aceAutoStemsV1?.pending?.[id], 'S36 second revision should settle');
+    await waitForClaimEvidence(async () => (await readAutoClaimReplies(tabs)).length >= 4, 'S36 both tabs must finish the second claim');
+    assertEqual(transfers(), [1, 1], 'S36 once per legitimate version');
+    assert(hasStem(0), 'S36 the first verified version must be preserved');
+
+    const replay = revision(0);
+    replay['2'].tracks[0].local_audio += '?replayed=1';
+    const deltaCount = mock.requestCount('/api/songs/changes');
+    mock.updateSong(id, { stems: replay });
+    await waitForClaimEvidence(() => mock.requestCount('/api/songs/changes') >= deltaCount + 2, 'S36 both stale tabs must observe the replayed version');
+    await waitForClaimEvidence(async () => (await readAutoClaimReplies(tabs)).length >= 6, 'S36 both tabs must reach the claim gate for each update');
+    const claims = await readAutoClaimReplies(tabs);
+    results.s36Claims = { claims, stemTransfers: transfers() };
+    assert(claims.every(({ mode, ok }) => mode === 'stems' && ok), 'S36 every stem claim decision should complete successfully');
+    assertEqual(claims.map(({ assets }) => assets).sort(), [0, 0, 0, 0, 1, 1], 'S36 allow only the two genuine distinct stem revisions across six racing claims');
+    assertEqual(transfers(), [1, 1], 'S36 old version replay with renewed URL may not transfer again');
+    assertEqual(relFiles(fixture.downloadsDir).length, 2, 'S36 exactly two verified versions are retained');
+    assertEqual(mock.log.filter(({ method }) => method === 'POST').length, 0, 'S36 no generation request for ready stems');
+  } finally {
+    await fixture.close();
+    mock.removeSong(id);
+  }
+});
+
 scenario('S7_logged_out_shows_login_hint', async () => {
   await context.clearCookies();
   await page.goto(mock.base + '/create/?auth-off', { waitUntil: 'domcontentloaded' });
@@ -1392,6 +1667,18 @@ scenario('S8_no_injection_on_non_create_pages', async () => {
 });
 
 /* ------------------------------ 主流程 ------------------------------ */
+function monitorPageErrors(tab) {
+  tab.on('pageerror', (e) => results.pageErrors.push({ scenario: currentScenario, error: String(e) }));
+  tab.on('console', (m) => {
+    if (m.type() !== 'error') return;
+    const url = (m.location && m.location().url) || '';
+    const text = m.text();
+    // The mocked site has no favicon.
+    if (/favicon/i.test(url) || /favicon/i.test(text)) return;
+    results.consoleErrors.push({ scenario: currentScenario, text, url });
+  });
+}
+
 async function main() {
   const e2eTmp = path.join(TMP, 'e2e');
   ensureCleanDir(e2eTmp);
@@ -1407,7 +1694,8 @@ async function main() {
   context = launched.context;
   results.browser = {
     mode: 'bundled-chromium',
-    executable: chromium.executablePath(),
+    executable: CHROMIUM_EXECUTABLE,
+    headless: process.env.ACE_E2E_HEADLESS === '1',
     version: await launched.sw.evaluate(() => navigator.userAgent),
     extensionId: await launched.sw.evaluate(() => chrome.runtime.id),
     mockBase: mock.base,
@@ -1417,15 +1705,7 @@ async function main() {
   assert(results.browser.nativeIsolation, '隔離測試副本必須拒絕所有真 native host 連線');
 
   page = context.pages()[0] || (await context.newPage());
-  page.on('pageerror', (e) => results.pageErrors.push({ scenario: currentScenario, error: String(e) }));
-  page.on('console', (m) => {
-    if (m.type() !== 'error') return;
-    const url = (m.location && m.location().url) || '';
-    const text = m.text();
-    // mock 站沒有 favicon 資源時 Chrome 會噴 404 console error，與擴充功能無關（Lead 要求濾掉）。
-    if (/favicon/i.test(url) || /favicon/i.test(text)) return;
-    results.consoleErrors.push({ scenario: currentScenario, text, url });
-  });
+  monitorPageErrors(page);
 
   const requestedScenario = process.env.ACE_E2E_SCENARIO || '';
   const selectedScenarios = requestedScenario ? scenarios.filter((item) => item.name.startsWith(requestedScenario)) : scenarios;

@@ -3,11 +3,13 @@
 // 所有歌單抓取、命名、排程與進度計算都在 content script（content.js）完成，
 // 這樣即使 service worker 被 Chrome 回收，也不會中斷整個批次工作。
 'use strict';
-importScripts('diagnostics.js', 'music-hub.js');
+importScripts('diagnostics.js', 'music-hub.js', 'auto-download-claims.js');
 
 const DOWNLOAD_TIMEOUT_MS = 180000;
-const pending = new Map(); // downloadId -> { done, filename }
+const pending = new Map(); // downloadId -> { done, wait, filename, adopted }
+const activeDownloadRequests = new Map();
 let lastCompletedId = null;
+let dispatchAutoDownload;
 
 // 命名爐改完檔名後通知所有分頁重新整理本機索引；沒有任何分頁在線時安靜略過。
 async function broadcastToAceTabs(message) {
@@ -92,22 +94,137 @@ function respondLater(fn, sendResponse) {
   return true;
 }
 
-function startDownload(msg) {
-  return new Promise((resolve) => {
-    const url = String(msg.url || '');
-    if (!/^(https?:|data:|blob:)/i.test(url)) {
-      resolve({ ok: false, error: '不支援的 URL 類型' });
-      return;
-    }
-    let filename = String(msg.filename || '').trim();
-    if (!filename || filename.startsWith('/') || /^[a-zA-Z]:/.test(filename) || filename.includes('\\') || filename.split('/').some((part) => part === '.' || part === '..' || part === '')) {
-      resolve({ ok: false, error: '檔名不合法' });
-      return;
-    }
-    const conflictAction = msg.conflictAction === 'overwrite' ? 'overwrite' : 'uniquify';
+const R2_SIGNATURE_FIELDS = [
+  'X-Amz-Algorithm', 'X-Amz-Credential', 'X-Amz-Date',
+  'X-Amz-Expires', 'X-Amz-Signature', 'X-Amz-SignedHeaders',
+];
+const R2_AUTH_FIELDS = new Set([...R2_SIGNATURE_FIELDS, 'X-Amz-Security-Token']);
 
+function downloadSource(url) {
+  try {
+    const parsed = new URL(url);
+    // R2 refreshes the signature while keeping the same object URL. Keep
+    // application query parameters such as kind, v and versionId intact.
+    if (parsed.protocol === 'https:' && !parsed.username && !parsed.password && parsed.hostname.endsWith('.r2.cloudflarestorage.com') &&
+        R2_SIGNATURE_FIELDS.every((field) => parsed.searchParams.getAll(field).length === 1)) {
+      const base = parsed.origin + parsed.pathname;
+      const query = parsed.search.slice(1).split('&')
+        .filter((part) => !R2_AUTH_FIELDS.has(part.split('=', 1)[0])).join('&');
+      return {
+        key: base + (query ? '?' + query : '') + parsed.hash,
+        signedPath: '^' + base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\?',
+      };
+    }
+  } catch (_) { /* An invalid URL is left to Chrome to reject. */ }
+  return { key: url };
+}
+
+function downloadPathMatch(actual, filename) {
+  actual = String(actual || '').replaceAll('\\', '/');
+  if (/^[a-z]:\//i.test(actual) || actual.startsWith('//')) {
+    actual = actual.toLowerCase();
+    filename = filename.toLowerCase();
+  }
+  const tail = '/' + filename;
+  if (actual.endsWith(tail)) return 'exact';
+  if (actual.replace(/ \([1-9]\d*\)(?=\.[^./]+$|$)/, '').endsWith(tail)) return 'uniquified';
+  return '';
+}
+
+function searchDownloads(query) {
+  return new Promise((resolve, reject) => {
+    const unavailable = () => reject(new Error('無法查詢 Chrome 下載紀錄'));
+    const timer = setTimeout(unavailable, 15000);
+    try {
+      chrome.downloads.search(query, (records) => {
+        clearTimeout(timer);
+        if (chrome.runtime.lastError || !Array.isArray(records)) unavailable();
+        else resolve(records);
+      });
+    } catch (_) {
+      clearTimeout(timer);
+      unavailable();
+    }
+  });
+}
+
+async function findPriorDownload(url, source, filename) {
+  const order = { orderBy: ['-startTime'], limit: 0 };
+  const records = source.signedPath
+    ? (await Promise.all([
+        searchDownloads({ ...order, urlRegex: source.signedPath }),
+        searchDownloads({ ...order, finalUrlRegex: source.signedPath }),
+      ])).flat()
+    : await searchDownloads({ ...order, url });
+  const matches = records.filter((record) =>
+    Number.isSafeInteger(record?.id) && record.id >= 0 &&
+    record.byExtensionId === chrome.runtime.id &&
+    (downloadSource(record.url).key === source.key ||
+      source.signedPath && downloadSource(record.finalUrl).key === source.key) &&
+    downloadPathMatch(record.filename, filename));
+  const complete = matches.filter((record) => record.state === 'complete' && record.exists === true && record.fileSize > 0);
+  return complete.find((record) => downloadPathMatch(record.filename, filename) === 'exact') ??
+    complete[0] ?? matches.find((record) => record.state === 'in_progress');
+}
+
+function uncertainDownload(error) {
+  return { ok: false, error, noFallback: true };
+}
+
+function interruptedDownload(reason, adopted) {
+  const error = reason || '下載中斷';
+  return adopted || /^(USER_|FILE_)/.test(error) ? uncertainDownload(error) : { ok: false, error };
+}
+
+function completedDownload(record, filename, duplicateSkipped = false) {
+  const actual = record?.filename || '';
+  if (!actual) return uncertainDownload('Chrome 回報下載完成，但無法確認檔案路徑');
+  return {
+    ok: true,
+    downloadId: record.id,
+    absolute: actual,
+    bytes: Math.max(0, record.fileSize || 0),
+    mismatch: downloadPathMatch(actual, filename) !== 'exact',
+    actualPath: actual,
+    desiredPath: filename,
+    ...(duplicateSkipped ? { duplicateSkipped: true } : {}),
+  };
+}
+
+function joinedDownload(result, filename) {
+  if (!result.ok) return { ...result, noFallback: true };
+  const match = downloadPathMatch(result.absolute, filename);
+  if (!match) return uncertainDownload('既有下載的實際路徑已變更');
+  return { ...result, desiredPath: filename, mismatch: match !== 'exact', duplicateSkipped: true };
+}
+
+function readDownloadOutcome(id, item, completedEvent = false) {
+  void searchDownloads({ id }).then((records) => {
+    if (pending.get(id) !== item) return;
+    const record = records.find((entry) => entry?.id === id);
+    if (completedEvent || record?.state === 'complete') {
+      const result = item.adopted && !downloadPathMatch(record?.filename, item.filename)
+        ? uncertainDownload('既有下載的實際路徑已變更')
+        : completedDownload(record, item.filename, item.adopted);
+      item.done(result);
+      if (result.ok) {
+        lastCompletedId = id;
+        notifyLocalFilesChanged();
+      }
+    } else if (record?.state === 'interrupted') {
+      item.done(interruptedDownload(record.error, item.adopted));
+    }
+  }, () => {
+    if (completedEvent && pending.get(id) === item) item.done(uncertainDownload('無法確認 Chrome 的下載結果'));
+  });
+}
+
+function transferDownload(url, filename, conflictAction, prior = null) {
+  const watched = prior && pending.get(prior.id);
+  if (watched) return watched.wait().then((result) => joinedDownload(result, filename));
+  const result = new Promise((resolve) => {
     let settled = false;
-    let id = null;
+    let id = prior?.id ?? null;
     let nameEntry = null;
     const finish = (result) => {
       if (settled) return;
@@ -120,16 +237,22 @@ function startDownload(msg) {
     };
     const timer = setTimeout(() => {
       if (settled) return;
-      if (id != null) {
+      if (id != null && !prior) {
         try {
           chrome.downloads.cancel(id);
         } catch (_) {
           /* ignore */
         }
       }
-      finish({ ok: false, error: '下載逾時（' + Math.round(DOWNLOAD_TIMEOUT_MS / 1000) + ' 秒）' });
+      finish(uncertainDownload('下載逾時（' + Math.round(DOWNLOAD_TIMEOUT_MS / 1000) + ' 秒）'));
     }, DOWNLOAD_TIMEOUT_MS);
 
+    if (prior) {
+      const item = { done: finish, wait: () => result, filename, adopted: true };
+      pending.set(id, item);
+      readDownloadOutcome(id, item);
+      return;
+    }
     nameEntry = queueName(url, filename, conflictAction);
     nameEntry.url = url;
     try {
@@ -146,13 +269,56 @@ function startDownload(msg) {
           return;
         }
         id = downloadId;
-        pending.set(id, { done: finish, filename });
+        const item = { done: finish, wait: () => result, filename, adopted: false };
+        pending.set(id, item);
         bindName(id, nameEntry);
+        // A fast download may have finished before Chrome returned its ID.
+        readDownloadOutcome(id, item);
       });
     } catch (err) {
       finish({ ok: false, error: String((err && err.message) || err) });
     }
   });
+  return result;
+}
+
+async function startDownload(msg) {
+  const url = String(msg.url || '');
+  if (!/^(https?:|data:|blob:)/i.test(url)) return { ok: false, error: '不支援的 URL 類型' };
+  const filename = String(msg.filename || '').trim();
+  if (!filename || filename.startsWith('/') || /^[a-zA-Z]:/.test(filename) || filename.includes('\\') ||
+      filename.split('/').some((part) => part === '.' || part === '..' || part === '')) {
+    return { ok: false, error: '檔名不合法' };
+  }
+  const conflictAction = msg.conflictAction === 'overwrite' ? 'overwrite' : 'uniquify';
+  if (conflictAction === 'overwrite' || /^(data|blob):/i.test(url)) return transferDownload(url, filename, conflictAction);
+
+  const source = downloadSource(url);
+  const destination = /windows/i.test(navigator.userAgent) ? filename.toLowerCase() : filename;
+  const revisedStem = typeof msg.revisedStem === 'string' && msg.revisedStem.length <= 131072 ? msg.revisedStem : '';
+  const key = JSON.stringify([source.key, destination, revisedStem]);
+  const active = activeDownloadRequests.get(key);
+  if (active) return joinedDownload(await active, filename);
+  const request = (async () => {
+    // A distinct automatic stem revision can replace the data behind an unchanged URL.
+    // Its durable claim was saved before dispatch, so content won't retry it on an unknown result.
+    if (revisedStem) return transferDownload(url, filename, conflictAction);
+    let prior;
+    try {
+      prior = await findPriorDownload(url, source, filename);
+    } catch (error) {
+      return uncertainDownload(error.message);
+    }
+    if (prior?.state === 'complete') return completedDownload(prior, filename, true);
+    if (prior?.paused) return uncertainDownload('這個檔案在 Chrome 的下載已暫停');
+    return transferDownload(url, filename, conflictAction, prior);
+  })();
+  activeDownloadRequests.set(key, request);
+  try {
+    return await request;
+  } finally {
+    activeDownloadRequests.delete(key);
+  }
 }
 
 let localFilesChangedTimer = 0;
@@ -195,27 +361,11 @@ chrome.downloads.onChanged.addListener((delta) => {
   if (!item) return;
   const state = delta.state && delta.state.current;
   if (state === 'complete') {
-    lastCompletedId = delta.id;
-    chrome.downloads.search({ id: delta.id }, (results) => {
-      const record = Array.isArray(results) && results[0] ? results[0] : null;
-      const actual = (record && record.filename) || '';
-      const wanted = item.filename.split('/').join('\\');
-      const mismatch = actual ? !actual.toLowerCase().endsWith('\\' + wanted.toLowerCase()) : false;
-      item.done({
-        ok: true,
-        downloadId: delta.id,
-        absolute: actual,
-        bytes: (record && record.fileSize) || 0,
-        mismatch,
-        actualPath: actual,
-        desiredPath: item.filename,
-      });
-      notifyLocalFilesChanged();
-    });
+    readDownloadOutcome(delta.id, item, true);
   } else if (state === 'interrupted') {
-    item.done({ ok: false, error: (delta.error && delta.error.current) || '下載中斷' });
+    item.done(interruptedDownload(delta.error?.current, item.adopted));
   } else if (delta.error && delta.error.current) {
-    item.done({ ok: false, error: delta.error.current });
+    item.done(interruptedDownload(delta.error.current, item.adopted));
   }
 });
 
@@ -292,7 +442,7 @@ let intakeBusy = false;
 let autoIntakeMutation = Promise.resolve();
 let autoIntakeRunning = false;
 
-function foregroundIntakeActivity() { return nativePending.size > 0 || pending.size > 0; }
+function foregroundIntakeActivity() { return nativePending.size > 0 || pending.size > 0 || activeDownloadRequests.size > 0; }
 
 function intakePathKey(value) {
   if (typeof value !== 'string' || value.length > 32767 || !/^[a-z]:[\\/]/i.test(value) || /[\x00-\x1f]/.test(value) || value.slice(2).includes(':')) return '';
@@ -825,6 +975,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (!msg || typeof msg.type !== 'string') return false;
   switch (msg.type) {
+    case 'ACE_AUTO_DOWNLOAD_ENABLE':
+    case 'ACE_AUTO_DOWNLOAD_CLAIM':
+      if (sender?.id !== chrome.runtime.id) return false;
+      dispatchAutoDownload ||= AceAutoDownloadClaims.create(chrome.storage.local);
+      return respondLater(() => dispatchAutoDownload(msg), sendResponse);
     case 'ACE_HOST_LOCAL_INDEX':
       return respondLater(async () => {
         await exportHistoryForIndex().catch(() => {});
@@ -893,6 +1048,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return { ok: true, windowId: window.id };
       }, sendResponse);
     case 'ACE_DOWNLOAD_FILE':
+      if (msg.revisedStem && sender?.id !== chrome.runtime.id) return false;
       return respondLater(() => startDownload(msg), sendResponse);
     case 'ACE_CANCEL_DOWNLOAD':
       // 並行下載時要取消所有進行中的下載

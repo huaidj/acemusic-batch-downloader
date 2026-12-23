@@ -27,8 +27,23 @@ export const { chromium } = loadPlaywright();
 
 export const TEST_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 export const PROJECT_ROOT = path.dirname(TEST_DIR);
-export const TMP = path.join(TEST_DIR, '.tmp');
-export const ARTIFACTS = path.join(TEST_DIR, 'artifacts');
+const requestedWorkDir = process.env.ACE_E2E_WORK_DIR;
+if (requestedWorkDir && !path.isAbsolute(requestedWorkDir)) {
+  throw new Error('ACE_E2E_WORK_DIR must be an absolute directory');
+}
+let runDir;
+if (requestedWorkDir) {
+  fs.mkdirSync(requestedWorkDir, { recursive: true });
+  runDir = fs.mkdtempSync(path.join(fs.realpathSync(requestedWorkDir), 'run-'));
+}
+export const TMP = runDir ? path.join(runDir, 'tmp') : path.join(TEST_DIR, '.tmp');
+export const ARTIFACTS = runDir ? path.join(runDir, 'artifacts') : path.join(TEST_DIR, 'artifacts');
+
+const requestedChromium = process.env.ACE_TEST_CHROMIUM;
+if (requestedChromium && (!path.isAbsolute(requestedChromium) || !fs.statSync(requestedChromium, { throwIfNoEntry: false })?.isFile())) {
+  throw new Error('ACE_TEST_CHROMIUM must point to an existing Chromium executable');
+}
+export const CHROMIUM_EXECUTABLE = requestedChromium || chromium.executablePath();
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -105,6 +120,18 @@ globalThis.__ACEDL_TEST_MODE__ = true;
       if (flags.acedlTestInvalidateAfter !== undefined && sent >= Number(flags.acedlTestInvalidateAfter)) flags.acedlTestInvalidated = '1';
     }
     if (flags.acedlTestInvalidated === '1') throw new Error('Extension context invalidated.');
+    if (msg.type === 'ACE_AUTO_DOWNLOAD_CLAIM') {
+      const index = args.findIndex((value) => typeof value === 'function');
+      if (index !== -1) {
+        const callback = args[index];
+        args[index] = (reply) => {
+          const observed = JSON.parse(flags.acedlTestAutoClaims || '[]');
+          observed.push({ mode: msg.mode, ok: !!reply?.ok, tasks: reply?.claimed?.length || 0, assets: reply?.assetIndexes?.length || 0 });
+          flags.acedlTestAutoClaims = JSON.stringify(observed);
+          return callback(reply);
+        };
+      }
+    }
     if (msg.type === 'ACE_OPEN_PLAYER') {
       const calls = JSON.parse(flags.acedlTestPlayerCalls || '[]');
       calls.push(msg.songId || null);
@@ -263,7 +290,8 @@ export async function launchExtensionContext({ profileDir, extDir, downloadsDir 
     '--mute-audio',
   ];
   const context = await chromium.launchPersistentContext(profileDir, {
-    headless: false,
+    headless: process.env.ACE_E2E_HEADLESS === '1',
+    executablePath: CHROMIUM_EXECUTABLE,
     viewport: null,
     ignoreDefaultArgs: ['--disable-extensions'],
     args,

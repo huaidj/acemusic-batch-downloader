@@ -13,6 +13,7 @@ const ALIAS_HELPERS = PLAYER.slice(PLAYER.indexOf('  function resolveFileAlias('
 const INTAKE_QUEUE_KEY = 'aceBrowserIntakeQueueV1';
 const INTAKE_AUTO_KEY = 'aceBrowserIntakeAutoV1';
 const INTAKE_AUTO_ALARM = 'ace-browser-intake-auto';
+const SHARED_URL = 'https://example.invalid/shared.jpg';
 
 function harness({ native, local = new Map(), records = new Map(), clock = { now: 1_800_000 }, alarms = new Map() } = {}) {
   const listeners = {};
@@ -28,7 +29,14 @@ function harness({ native, local = new Map(), records = new Map(), clock = { now
       onDeterminingFilename: event('filename'), onChanged: event('changed'),
       download: (options, callback) => callbacks.push({ options, callback }),
       cancel: (id) => cancelled.push(id),
-      search: ({ id }, callback) => callback([records.get(id) || { filename: 'F:\\isolated\\unknown.mp3', fileSize: 100 }]),
+      search: (query, callback) => {
+        const matching = [...records.values()].filter((record) =>
+          (query.id === undefined || record.id === query.id) &&
+          (query.url === undefined || record.url === query.url) &&
+          (!query.urlRegex || new RegExp(query.urlRegex).test(record.url)) &&
+          (!query.finalUrlRegex || new RegExp(query.finalUrlRegex).test(record.finalUrl)));
+        callback(matching);
+      },
     },
     alarms: {
       onAlarm: event('alarm'),
@@ -59,15 +67,22 @@ function harness({ native, local = new Map(), records = new Map(), clock = { now
     };
   }
   class TestDate extends Date { static now() { return clock.now; } }
-  const context = vm.createContext({ chrome, console, Map, Set, String, Promise, Date: TestDate, JSON, navigator: { userAgent: 'isolated-test' }, importScripts() {}, setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { fn, delay }); return id; }, clearTimeout(id) { timers.delete(id); } });
+  const context = vm.createContext({ chrome, console, Map, Set, String, Promise, Date: TestDate, JSON, URL, navigator: { userAgent: 'Windows isolated-test' }, importScripts() {}, setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { fn, delay }); return id; }, clearTimeout(id) { timers.delete(id); } });
   vm.runInContext(SOURCE, context, { filename: 'src/background.js' });
-  const start = (filename, url = 'https://example.invalid/shared.jpg') => vm.runInContext('startDownload', context)({ url, filename });
-  const determine = (id, url = 'https://example.invalid/shared.jpg') => {
+  const start = (filename, url = SHARED_URL, conflictAction) => vm.runInContext('startDownload', context)({ url, filename, conflictAction });
+  const determine = (id, url = SHARED_URL) => {
     const output = { calls: [], async: false };
     output.async = listeners.filename({ id, url }, (suggestion) => output.calls.push(suggestion));
     return output;
   };
-  const complete = (id, filename) => { records.set(id, { filename: 'F:\\isolated\\' + filename.replaceAll('/', '\\'), fileSize: 100 }); listeners.changed({ id, state: { current: 'complete' } }); };
+  const downloadRecord = (id, filename, extra = {}) => ({
+    id, url: SHARED_URL, state: 'complete', exists: true, byExtensionId: chrome.runtime.id,
+    filename: 'F:\\isolated\\' + filename.replaceAll('/', '\\'), fileSize: 100, ...extra,
+  });
+  const complete = (id, filename, extra) => {
+    records.set(id, downloadRecord(id, filename, extra));
+    listeners.changed({ id, state: { current: 'complete' } });
+  };
   const pendingCounts = () => JSON.parse(vm.runInContext('JSON.stringify({ pending: pending.size, names: namedQueue.size, ids: namedById.size, waiters: filenameWaiters.size })', context));
   const message = (msg, sender = { id: chrome.runtime.id }) => new Promise((resolve) => listeners.message(msg, sender, (reply) => resolve(JSON.parse(JSON.stringify(reply)))));
   const settleAuto = () => vm.runInContext('autoIntakeMutation', context);
@@ -79,13 +94,15 @@ function harness({ native, local = new Map(), records = new Map(), clock = { now
     alarms.delete(INTAKE_AUTO_ALARM);
     return listeners.alarm(alarm);
   };
-  return { chrome, callbacks, start, determine, complete, cancelled, pendingCounts, timers, records, message, session, local, alarms, clock, settleAuto, fireAutoAlarm, deliverAutoAlarm, startup: listeners.startup };
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  return { chrome, callbacks, start, determine, complete, downloadRecord, flush, cancelled, pendingCounts, timers, records, message, session, local, alarms, clock, settleAuto, fireAutoAlarm, deliverAutoAlarm, startup: listeners.startup };
 }
 
 test('同 URL：較早請求啟動失敗，只刪自己的命名 entry，不誤用另一首歌名稱', async () => {
   const h = harness();
   const first = h.start('music/A.jpg');
   const second = h.start('music/B.jpg');
+  await h.flush();
   h.chrome.runtime.lastError = { message: 'first request failed to start' };
   h.callbacks[0].callback(undefined);
   h.chrome.runtime.lastError = null;
@@ -103,6 +120,7 @@ test('同 URL：filename事件與API callback都亂序，仍以downloadId精確�
   const h = harness();
   const a = h.start('music/A.jpg');
   const b = h.start('music/B.jpg');
+  await h.flush();
   const bName = h.determine(202);
   const aName = h.determine(101);
   assert.equal(aName.calls.length, 0);
@@ -120,6 +138,7 @@ test('API callback先到：filename事件不用猜URL佇列順序', async () => 
   const h = harness();
   const a = h.start('music/A.jpg');
   const b = h.start('music/B.jpg');
+  await h.flush();
   h.callbacks[1].callback(20); h.callbacks[0].callback(10);
   assert.equal(h.determine(20).calls[0].filename, 'music/B.jpg');
   assert.equal(h.determine(10).calls[0].filename, 'music/A.jpg');
@@ -134,6 +153,7 @@ test('啟動同步throw和逾時後遲到callback都清理命名、不復活下�
   assert.equal(h.pendingCounts().names, 0);
   h.chrome.downloads.download = (options, callback) => h.callbacks.push({ options, callback });
   const delayed = h.start('music/late.jpg');
+  await h.flush();
   const name = h.determine(40);
   const timeout = [...h.timers].find(([, item]) => item.delay === 180000);
   timeout[1].fn();
@@ -148,6 +168,7 @@ test('啟動同步throw和逾時後遲到callback都清理命名、不復活下�
 test('合法A..B檔名可下載；絕對路徑、反斜線與真正 traversal segment拒絕', async () => {
   const h = harness();
   const good = h.start('music/A..B/A..B.mp3');
+  await h.flush();
   assert.equal(h.callbacks.length, 1, 'internal periods are legal');
   h.callbacks[0].callback(1);
   assert.equal(h.determine(1).calls[0].filename, 'music/A..B/A..B.mp3');
@@ -159,6 +180,145 @@ test('合法A..B檔名可下載；絕對路徑、反斜線與真正 traversal se
     assert.match(result.error, /檔名不合法/);
   }
   assert.equal(h.callbacks.length, 1);
+});
+
+test('同來源同目的地併行請求只派發一次，重啟後可用較舊的完整檔案', async () => {
+  const h = harness();
+  const first = h.start('music/song.jpg');
+  const duplicate = h.start('MUSIC/SONG.jpg');
+  await h.flush();
+  assert.equal(h.callbacks.length, 1);
+  h.callbacks[0].callback(42);
+  h.determine(42);
+  h.complete(42, 'music/song.jpg', { startTime: '2025-01-01T00:00:00Z' });
+  assert.equal((await first).downloadId, 42);
+  assert.equal((await duplicate).duplicateSkipped, true);
+
+  const restarted = harness({ records: h.records });
+  const copy = await restarted.start('music/song.jpg');
+  assert.equal(copy.downloadId, 42);
+  assert.equal(copy.duplicateSkipped, true);
+  assert.equal(copy.mismatch, false);
+  assert.equal(restarted.callbacks.length, 0);
+});
+
+function signedR2(version = 'first', signature = 'old') {
+  const url = new URL('https://test.r2.cloudflarestorage.com/bucket/a.flac');
+  for (const field of ['Algorithm', 'Credential', 'Date', 'Expires', 'Signature', 'SignedHeaders']) {
+    url.searchParams.set('X-Amz-' + field, signature);
+  }
+  url.searchParams.set('versionId', version);
+  return url.href;
+}
+
+test('R2 簽章更新可對上原請求的最終網址，保留真正的物件版本參數', async () => {
+  const h = harness();
+  h.records.set(8, h.downloadRecord(8, 'music/song (28).flac', { finalUrl: signedR2() }));
+  const prior = await h.start('music/song.flac', signedR2('first', 'fresh'));
+  assert.equal(prior.downloadId, 8);
+  assert.equal(prior.duplicateSkipped, true);
+  assert.equal(prior.mismatch, true);
+  assert.match(prior.absolute, /song \(28\)\.flac$/);
+  assert.equal(h.callbacks.length, 0);
+
+  const versionUrl = signedR2('second', 'fresh');
+  const newVersion = h.start('music/song.flac', versionUrl);
+  await h.flush();
+  assert.equal(h.callbacks.length, 1);
+  h.callbacks[0].callback(9);
+  h.determine(9, versionUrl);
+  h.complete(9, 'music/song (29).flac', { url: versionUrl });
+  assert.equal((await newVersion).downloadId, 9);
+
+  const rawPlus = signedR2('A+B').replace('A%2BB', 'A+B');
+  const encodedSpace = signedR2('A B').replace('A+B', 'A%20B');
+  h.records.set(10, h.downloadRecord(10, 'music/song.flac', { url: rawPlus }));
+  const encodedVersion = h.start('music/song.flac', encodedSpace);
+  await h.flush();
+  assert.equal(h.callbacks.length, 2, 'non-auth query bytes distinguish the resources');
+  h.callbacks[1].callback(11);
+  h.determine(11, encodedSpace);
+  h.complete(11, 'music/song (30).flac', { url: encodedSpace });
+  assert.equal((await encodedVersion).downloadId, 11);
+});
+
+test('下載歷史的其他目的地、其他擴充功能或已移除的檔案不能當作成功', async () => {
+  const h = harness();
+  h.records.set(1, h.downloadRecord(1, 'different/song.jpg'));
+  h.records.set(2, h.downloadRecord(2, 'music/song.jpg', { byExtensionId: 'different-extension' }));
+  h.records.set(3, h.downloadRecord(3, 'music/song.jpg', { exists: false }));
+  const request = h.start('music/song.jpg');
+  await h.flush();
+  assert.equal(h.callbacks.length, 1);
+  h.callbacks[0].callback(4);
+  h.determine(4);
+  h.complete(4, 'music/song.jpg');
+  assert.equal((await request).downloadId, 4);
+});
+
+test('接續 Chrome 仍在執行的下載，並且尊重使用者暫停', async () => {
+  const h = harness();
+  h.records.set(4, h.downloadRecord(4, 'music/song.jpg', { state: 'in_progress', exists: false, fileSize: -1 }));
+  const request = h.start('music/song.jpg');
+  await h.flush();
+  assert.equal(h.pendingCounts().pending, 1);
+  assert.equal(h.callbacks.length, 0);
+  h.complete(4, 'music/song.jpg');
+  assert.equal((await request).duplicateSkipped, true);
+
+  h.records.set(5, h.downloadRecord(5, 'music/paused.jpg', { state: 'in_progress', paused: true }));
+  const paused = await h.start('music/paused.jpg');
+  assert.equal(paused.ok, false);
+  assert.equal(paused.noFallback, true);
+  assert.equal(h.callbacks.length, 0);
+});
+
+test('舊來源和新簽章同時對應到同一個既有下載時，不丟掉原等待者', async () => {
+  const h = harness();
+  const originalPath = 'music/song (28).flac';
+  const first = h.start(originalPath);
+  await h.flush();
+  h.callbacks[0].callback(4);
+  h.determine(4);
+  h.records.set(4, h.downloadRecord(4, originalPath, { finalUrl: signedR2(), state: 'in_progress' }));
+  const reused = h.start('music/song.flac', signedR2('first', 'new'));
+  await h.flush();
+  assert.equal(h.callbacks.length, 1);
+  h.complete(4, originalPath, { finalUrl: signedR2() });
+  assert.equal((await first).ok, true);
+  const result = await reused;
+  assert.equal(result.duplicateSkipped, true);
+  assert.equal(result.mismatch, true);
+  assert.equal(result.desiredPath, 'music/song.flac');
+});
+
+test('結果不明禁止重抓；明確覆寫和 blob 保留原本下載行為', async () => {
+  const h = harness();
+  h.chrome.downloads.search = (_query, callback) => callback(undefined);
+  const unknown = await h.start('music/song.jpg');
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.noFallback, true);
+  assert.equal(h.callbacks.length, 0);
+
+  const forced = h.start('music/song.jpg', SHARED_URL, 'overwrite');
+  const blob = h.start('music/song.jpg', 'blob:https://example.invalid/one');
+  assert.deepEqual(h.callbacks.map(({ options }) => options.conflictAction), ['overwrite', 'uniquify']);
+  for (const { callback } of h.callbacks) {
+    h.chrome.runtime.lastError = { message: 'fixture failure' };
+    callback(undefined);
+  }
+  assert.equal((await forced).ok, false);
+  assert.equal((await blob).ok, false);
+});
+
+test('Chrome 在回傳下載 ID 前已經完成時，回讀實際檔案取得結果', async () => {
+  const h = harness();
+  const request = h.start('music/fast.jpg');
+  await h.flush();
+  h.complete(1, 'music/fast.jpg');
+  h.callbacks[0].callback(1);
+  assert.equal((await request).downloadId, 1);
+  assert.deepEqual(h.pendingCounts(), { pending: 0, names: 0, ids: 0, waiters: 0 });
 });
 
 test('瀏覽器整理僅派送本擴充功能已完成、路徑一致的下載，並逐項回報結果', async () => {
@@ -474,6 +634,7 @@ test('本機工具 ping 期間開始前景下載，仍讓出尚未派送的整�
   const run = h.fireAutoAlarm();
   await ready;
   const foreground = h.start('music/current.mp3');
+  await h.flush();
   h.callbacks[0].callback(83);
   releasePing({ ok: true });
   await run;
@@ -496,6 +657,7 @@ test('前景下載延後自動補整理但不增加退避；舊版工具只在�
   await h.message({ ...intakeFixture(h, 41), enqueueOnly: true });
   await h.settleAuto();
   const foreground = h.start('music/current.mp3');
+  await h.flush();
   h.callbacks[0].callback(70);
   await h.fireAutoAlarm();
   assert.equal(nativeCalls, 0);

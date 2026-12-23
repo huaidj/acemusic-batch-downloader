@@ -1,5 +1,5 @@
 // content.js — ACE Music 批量下載器的頁面端：UI 面板 + 歌單抓取 + 下載排程。
-// 全部狀態留在頁面內（content script），service worker 只負責真正呼叫 chrome.downloads。
+// 頁面建立下載計畫，由 service worker 統一核發自動下載紀錄並呼叫 chrome.downloads。
 'use strict';
 (() => {
   const N = globalThis.AceDLNaming;
@@ -295,9 +295,9 @@ const KEY_UNAVAILABLE = 'aceUnavailable';
   function storageSet(obj) {
     return new Promise((resolve) => {
       try {
-        chrome.storage.local.set(obj, () => resolve());
+        chrome.storage.local.set(obj, () => resolve(!chrome.runtime.lastError));
       } catch (err) {
-        resolve();
+        resolve(false);
       }
     });
   }
@@ -665,10 +665,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     autoIntakeCb.addEventListener('change', () => setIntakeAutoEnabled(autoIntakeCb.checked));
     behaviorRows.append(el('label', { class: 'chk', title: '本機工具恢復後，自動補整理可安全重試的檔案。適用所有下載資料夾。' }, [autoIntakeCb, '自動補整理']));
     const autoNewCb = el('input', { type: 'checkbox', 'data-opt': 'autoNew', checked: S.options.autoNew });
-    autoNewCb.addEventListener('change', () => {
+    autoNewCb.addEventListener('change', async () => {
       S.options.autoNew = autoNewCb.checked;
-      saveSettings();
-      if (S.options.autoNew) enableAutoNew();
+      const saved = await saveSettings();
+      if (S.options.autoNew && saved) enableAutoNew();
       else if (!liveWanted()) stopLive();
     });
     automaticRows.append(el('label', { class: 'chk', title: '開啟之後新完成的歌，自動下載上方勾選的類型（分軌會等分離完成）；需開著這個分頁' }, [autoNewCb, '新歌自動下載']));
@@ -2709,27 +2709,27 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
    * 新歌自動下載：只處理「開啟之後」完成的歌；分軌等分離完成；同一首同一組分軌只自動一次
    * ------------------------------------------------------------------ */
   const KEY_AUTO = 'aceAutoNew';
-  const AUTO = { since: 0, done: {}, queue: [], timer: 0, busy: false };
+  const AUTO = { since: 0, done: {}, legacyBlockThrough: 0, queue: [], timer: 0, busy: false };
+  function applyAutoState(data = {}) {
+    AUTO.since = Number(data?.since) || 0;
+    AUTO.legacyBlockThrough = Number(data?.legacyBlockThrough) || 0;
+    AUTO.done = data?.done && typeof data.done === 'object' ? data.done : {};
+  }
   async function loadAutoState() {
     const got = await storageGet([KEY_AUTO]);
-    const data = (got && got[KEY_AUTO]) || {};
-    AUTO.since = Number(data.since) || 0;
-    AUTO.done = data.done && typeof data.done === 'object' ? data.done : {};
-  }
-  function saveAutoState() {
-    // 只留最近 500 首的紀錄
-    const entries = Object.entries(AUTO.done).sort((a, b) => (b[1].at || 0) - (a[1].at || 0)).slice(0, 500);
-    AUTO.done = Object.fromEntries(entries);
-    return storageSet({ [KEY_AUTO]: { since: AUTO.since, done: AUTO.done } });
+    applyAutoState(got?.[KEY_AUTO]);
   }
   async function enableAutoNew() {
-    await loadAutoState();
-    if (!AUTO.since) {
-      AUTO.since = Date.now();
-      await saveAutoState();
-      flash('已開啟新歌自動下載：之後完成的新歌會自動下載');
+    try {
+      const reply = await withConnectionTimeout(sendMessage({ type: 'ACE_AUTO_DOWNLOAD_ENABLE' }), 10000, null);
+      if (!reply?.ok) throw new Error(reply?.error);
+      applyAutoState(reply.state);
+      if (reply.initialized) flash('已開啟新歌自動下載：之後完成的新歌會自動下載');
+      checkAutoNew();
+      startLive();
+    } catch (_) {
+      flash('無法保存自動下載狀態，請稍後再開啟');
     }
-    startLive();
   }
   function stemsKeyOf(song) {
     return readyStemsSnapshot(song).fingerprint;
@@ -2747,35 +2747,38 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       const created = songMs(song.finished_at) || songMs(song.created_at);
       if (created < AUTO.since || !P.isDone(song) || stemsRunning(song)) continue;
       const key = stemsKeyOf(song);
-      const prev = AUTO.done[song.task_id];
-      if (prev && prev.stems === key) continue;
+      const prev = Object.hasOwn(AUTO.done, song.task_id) ? AUTO.done[song.task_id] : null;
+      if ((!prev && created <= AUTO.legacyBlockThrough) || prev?.stems === key || prev?.previous?.includes(key)) continue;
       due.push(song);
     }
     if (!due.length) return;
     for (const song of due) {
-      if (!AUTO.queue.some((s) => s.task_id === song.task_id)) AUTO.queue.push(song);
+      const queued = AUTO.queue.findIndex((item) => item.task_id === song.task_id);
+      if (queued < 0) AUTO.queue.push(song);
+      else AUTO.queue[queued] = song;
       if (!AUTO.done[song.task_id]) emitPageEvent({ type: 'song_new', task_id: song.task_id, title: (song.meta && song.meta.title) || '' });
     }
     runAutoQueue();
   }
-  function runAutoQueue() {
+  async function runAutoQueue() {
     clearTimeout(AUTO.timer);
-    if (!AUTO.queue.length) return;
+    if (!S.options.autoNew || S.runtimeInvalidated || !AUTO.queue.length) return;
     if (S.starting || S.running || AUTO.busy || AUTO_STEMS.busy) {
       AUTO.timer = setTimeout(runAutoQueue, 3000);
       return;
     }
     const types = autoTypes();
     const songs = AUTO.queue.splice(0, AUTO.queue.length);
-    for (const song of songs) AUTO.done[song.task_id] = { at: Date.now(), stems: stemsKeyOf(song) };
-    saveAutoState();
     if (!types.length) return;
-    emitPageEvent({ type: 'auto_download', task_ids: songs.map((s) => s.task_id), types });
     AUTO.busy = true;
-    startJob(songs, { types, auto: true }).catch(() => {}).finally(() => {
+    try {
+      await startJob(songs, { types, auto: true, autoNew: true });
+    } catch (err) {
+      DL.record('auto_download_error', { errorCode: err?.code, error: err?.message || '自動下載未完成' });
+    } finally {
       AUTO.busy = false;
       runAutoStemsQueue();
-    });
+    }
   }
 
   const KEY_AUTO_STEMS = 'aceAutoStemsV1';
@@ -2817,7 +2820,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     const observed = Object.fromEntries(Object.entries(AUTO_STEMS.observed).sort((a, b) => Number(b[1].at || 0) - Number(a[1].at || 0)).slice(0, 3000));
     AUTO_STEMS.observed = observed;
     const snapshot = JSON.parse(JSON.stringify({ version: 1, observed, pending: AUTO_STEMS.pending }));
-    AUTO_STEMS.saving = AUTO_STEMS.saving.then(() => storageSet({ [KEY_AUTO_STEMS]: snapshot })).catch(() => {});
+    AUTO_STEMS.saving = AUTO_STEMS.saving.then(() => storageSet({ [KEY_AUTO_STEMS]: snapshot })).catch(() => false);
     return AUTO_STEMS.saving;
   }
 
@@ -2842,7 +2845,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
           if (added.length) {
             const old = AUTO_STEMS.pending[id];
             const ids = [...new Set([...(old?.trackIds || []), ...added])].filter((trackId) => current.objects.has(trackId));
-            AUTO_STEMS.pending[id] = { taskId: id, fingerprint: current.fingerprint, trackIds: ids, at: Date.now(), attempted: false };
+            const revised = new Set([...(old?.revisedTrackIds || []), ...added.filter((trackId) => Object.hasOwn(previous.tracks || {}, trackId))]);
+            AUTO_STEMS.pending[id] = {
+              taskId: id, fingerprint: current.fingerprint, trackIds: ids, at: Date.now(), attempted: false,
+              revisedTrackIds: ids.filter((trackId) => revised.has(trackId)),
+            };
             queueAutoStems(id);
           }
         }
@@ -2886,13 +2893,20 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       for (const kind of ['midi', 'musicxml']) if (S.options[kind]) types.push(kind);
     }
     AUTO_STEMS.busy = true;
-    AUTO_STEMS.pending[id] = { ...pending, attempted: true };
+    const attempted = { ...pending, attempted: true };
+    AUTO_STEMS.pending[id] = attempted;
     try {
-      await saveAutoStemsState();
+      if (!await saveAutoStemsState()) {
+        if (AUTO_STEMS.pending[id] === attempted) AUTO_STEMS.pending[id] = pending;
+        DL.record('auto_stems_error', { taskId: id, errorCode: 'AUTO_STATE_WRITE_FAILED', error: '無法保存自動補分軌紀錄' });
+        return;
+      }
       if (!S.options.autoStems || S.runtimeInvalidated) return;
       const selected = { ...latest, stems: { '2': { status: 'done', tracks } } };
-      emitPageEvent({ type: 'auto_download', source: 'stems_ready', task_ids: [id], types });
-      await startJob([selected], { types, auto: true, autoStems: true });
+      await startJob([selected], {
+        types, auto: true, autoStems: true, stemFingerprints: current.tracks,
+        revisedTrackIds: new Set(pending.revisedTrackIds || []),
+      });
       const stillCurrent = AUTO_STEMS.pending[id]?.fingerprint === pending.fingerprint;
       if (stillCurrent && pending.trackIds.every((trackId) => stemRecordedAfter(id, trackId, pending.at))) delete AUTO_STEMS.pending[id];
     } catch (err) {
@@ -3281,7 +3295,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
    * ------------------------------------------------------------------ */
   function saveSettings() {
     updateSettingsSummary();
-    storageSet({ [KEY_SETTINGS]: { options: { ...S.options }, rootFolder: S.rootFolder } });
+    return storageSet({ [KEY_SETTINGS]: { options: { ...S.options }, rootFolder: S.rootFolder } });
   }
 
   function updateSettingsSummary() {
@@ -3438,7 +3452,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   /** 站點 API：MIDI / MusicXML 由站點生成後回傳 URL（生成期間由呼叫端顯示進度） */
   async function createApiFile(songId, kind, job) {
     const endpoint = `/api/songs/${encodeURIComponent(songId)}/download`;
+    const statusUrl = `${endpoint}?kind=${encodeURIComponent(kind)}`;
     const deadline = Date.now() + 180000;
+    let accepted = false;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       // 即使只生成 MIDI，也先確認下載端仍可用，避免失效頁面繼續消耗額度。
       await checkDownloadConnection(job);
@@ -3449,22 +3465,28 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
         DL.record('notation_blocked', { taskId: songId, kind, errorCode: error.code });
         throw error;
       }
-      DL.record('notation_submit', { taskId: songId, kind, phase: 'api' });
-      let response = await fetchDownloadApi(endpoint, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ kind }),
-      });
+      async function pollStatus() {
+        return fetchDownloadApi(statusUrl, { credentials: 'same-origin', cache: 'no-store' });
+      }
+      let response;
+      if (accepted) {
+        response = await pollStatus();
+      } else {
+        DL.record('notation_submit', { taskId: songId, kind, phase: 'api' });
+        response = await fetchDownloadApi(endpoint, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kind }),
+        });
+      }
       while (response.status === 202) {
+        accepted = true;
         assertJobActive(job);
         if (Date.now() > deadline) throw new Error(`${kind} 生成逾時`);
         await waitForJob(1500, job);
         await checkDownloadConnection(job);
-        response = await fetchDownloadApi(`${endpoint}?kind=${encodeURIComponent(kind)}`, {
-          credentials: 'same-origin',
-          cache: 'no-store',
-        });
+        response = await pollStatus();
       }
       const data = await readDownloadJson(response, job);
       assertJobActive(job);
@@ -3532,8 +3554,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   /* ------------------------------------------------------------------ *
    * 下載
    * ------------------------------------------------------------------ */
-  async function attemptDownload(url, filename, timeoutMs = 200000, job = S.activeJob) {
-    const conflictAction = job?.preserveFiles ? 'uniquify' : S.options.force ? 'overwrite' : 'uniquify';
+  async function attemptDownload(url, filename, timeoutMs = 200000, job = S.activeJob, revisedStem = false) {
+    const conflictAction = job?.force ? 'overwrite' : 'uniquify';
+    const canRetry = conflictAction !== 'overwrite' && !revisedStem && !/^(data|blob):/i.test(url);
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
         assertJobActive(job);
@@ -3543,23 +3566,24 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
             url,
             filename,
             conflictAction,
+            ...(revisedStem ? { revisedStem } : {}),
           }),
           timeoutMs,
           job,
           { settleOnCancelMs: 10000 },
         );
         if (response && typeof response.ok === 'boolean') return response;
-        return { ok: false, error: 'service worker 無回應' };
+        return { ok: false, error: 'service worker 無回應', noFallback: true };
       } catch (err) {
         if (isContextInvalidated(err) || (err && err.code === 'JOB_CANCELLED')) throw err;
-        if (attempt === 0) {
+        if (attempt === 0 && canRetry) {
           await waitForJob(400, job);
           continue;
         }
-        return { ok: false, error: String((err && err.message) || err) };
+        return { ok: false, error: String((err && err.message) || err), noFallback: true };
       }
     }
-    return { ok: false, error: 'service worker 無回應' };
+    return { ok: false, error: 'service worker 無回應', noFallback: true };
   }
 
   /** 備援：由頁面（帶 Cookie）把檔案抓成 blob URL，再交給 service worker 下載 */
@@ -3613,12 +3637,59 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     }
   }
 
+  async function claimAutomaticPlan(plan, songs, jobOpts) {
+    const snapshots = new Map(songs.map((song) => [song.task_id, readyStemsSnapshot(song)]));
+    const assets = [];
+    const indexes = new Map();
+    for (const task of plan.tasks) {
+      for (const file of task.files) {
+        if (file.skip || (file.kind !== 'stems' && file.source !== 'api')) continue;
+        const asset = { taskId: task.task_id, kind: file.kind };
+        if (file.kind === 'stems') {
+          asset.trackId = file.key.slice('stem:'.length);
+          asset.fingerprint = (jobOpts.stemFingerprints || snapshots.get(task.task_id)?.tracks)?.[asset.trackId];
+          if (jobOpts.revisedTrackIds?.has(asset.trackId)) asset.revisesExisting = true;
+        }
+        indexes.set(file, assets.length);
+        assets.push(asset);
+      }
+    }
+    const items = jobOpts.autoNew ? songs.map((song) => ({
+      taskId: song.task_id,
+      createdAt: songMs(song.finished_at) || songMs(song.created_at),
+      fingerprint: snapshots.get(song.task_id).fingerprint,
+    })) : [];
+    const reply = await withConnectionTimeout(sendMessage({
+      type: 'ACE_AUTO_DOWNLOAD_CLAIM', mode: jobOpts.autoNew ? 'new' : 'stems', items, assets,
+    }), 15000, null);
+    if (!reply?.ok || !Array.isArray(reply.claimed) || !Array.isArray(reply.assetIndexes)) {
+      throw new Error(reply?.error || '無法核對自動下載紀錄');
+    }
+    const claimed = new Set(reply.claimed);
+    const acceptedAssets = new Set(reply.assetIndexes);
+    const revisedStems = new Set(reply.revisedAssetIndexes || []);
+    for (const task of plan.tasks) {
+      for (const file of task.files) {
+        if (file.skip) continue;
+        const index = indexes.get(file);
+        if ((jobOpts.autoNew && !claimed.has(task.task_id)) || (index !== undefined && !acceptedAssets.has(index))) {
+          file.skip = true;
+          plan.skipped += 1;
+          plan.toDownload -= 1;
+        } else if (revisedStems.has(index)) file.revisedStem = assets[index].fingerprint;
+      }
+    }
+    const chosen = jobOpts.autoNew ? [...claimed] : plan.tasks.filter((task) => task.files.some((file) => !file.skip)).map((task) => task.task_id);
+    if (chosen.length) emitPageEvent({ type: 'auto_download', ...(jobOpts.autoStems ? { source: 'stems_ready' } : {}), task_ids: chosen, types: jobOpts.types });
+  }
+
   async function startOwnedJob(songs, jobOpts, lease) {
     if (jobOpts.auto) {
       songs = songs.filter((song) => song.meta?.rating !== 'bad');
       if (!songs.length) return;
     }
     const types = jobOpts.types || FILE_TYPES.filter((type) => S.options[type]);
+    const force = !jobOpts.auto && !!S.options.force;
     DL.record('job_start', { kind: types.join(','), counts: { songs: songs.length } });
     S.jobAuto = !!jobOpts.auto;
     if (!types.length) {
@@ -3637,7 +3708,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     }
     S.stopReason = '';
     await Promise.all([loadDownloadState(), ensureSiteModels()]);
-    if (!S.options.force || jobOpts.autoStems) await refreshDownloadIndex(true).catch(() => {});
+    if (!force) await refreshDownloadIndex(true).catch(() => {});
     const downloadRoot = S.rootFolder;
     const plan = P.buildDownloadPlan({
       songs,
@@ -3645,7 +3716,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
         types,
         root: downloadRoot,
         typeFolders: S.options.typeFolders,
-        force: jobOpts.autoStems ? false : S.options.force,
+        force,
         origin: location.origin,
         lossyModels: S.lossyModels,
       },
@@ -3668,7 +3739,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     }
 
     // 用實際檔案系統再跳過一次，避免重新下載之前（擴充功能／CLI／站點）已經抓過的檔案
-    if (!S.options.force || jobOpts.autoStems) {
+    if (!force) {
       let fsSkipped = 0;
       for (const task of plan.tasks) {
         for (const file of task.files) {
@@ -3687,11 +3758,25 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
       }
     }
 
+    if (jobOpts.auto) {
+      const enabled = () => jobOpts.autoNew ? S.options.autoNew : S.options.autoStems;
+      if (!enabled() || S.runtimeInvalidated) return;
+      try {
+        await claimAutomaticPlan(plan, songs, jobOpts);
+      } catch (err) {
+        DL.record('auto_download_error', { errorCode: 'AUTO_STATE_WRITE_FAILED', error: err?.message || '無法保存自動下載紀錄' });
+        return;
+      }
+      if (!enabled() || S.runtimeInvalidated) return;
+    }
+
     if (!plan.toDownload) {
       DL.record('job_done', { phase: 'done', counts: { done: 0, skipped: plan.skipped, total: plan.total } });
       S.progress = { done: 0, skipped: plan.skipped, failed: 0, total: plan.total, current: '', phase: 'done', activeDl: 0, activePrep: 0, elapsedMs: 0 };
       renderProgress();
-      flash(`沒有需要下載的檔案（${plan.total} 個都已存在，可勾「強制重下」）`);
+      flash(jobOpts.auto
+        ? '這批沒有需要新派發的下載，已略過現有檔案和已安排的工作'
+        : `沒有需要下載的檔案（${plan.total} 個都已存在，可勾「強制重下」）`);
       return;
     }
 
@@ -3719,7 +3804,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
     if (S.runtimeInvalidated) return;
     // 每批有獨立身分；停止後仍在返回的網路請求不能加入下一批。
-    const job = { auto: !!jobOpts.auto, preserveFiles: !!jobOpts.autoStems, lease };
+    const job = { auto: !!jobOpts.auto, force, preserveFiles: !!jobOpts.autoStems, lease };
     S.activeJob = job;
     S.running = true;
     S.cancelled = false;
@@ -3871,11 +3956,12 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
           }
           assertJobActive(job);
           DL.record('download_start', diagnosticProgress({ taskId: task.task_id, kind: file.kind, filename: file.filename }));
-          let result = await attemptDownload(url, file.path, 200000, job);
+          let result = await attemptDownload(url, file.path, 200000, job, file.revisedStem);
           if (!result.ok && S.cancelled) return;
           if (!result.ok) {
             assertJobActive(job);
             const firstError = result.error || '下載失敗';
+            if (result.noFallback) throw new Error(firstError);
             let blobUrl = '';
             try {
               blobUrl = await fetchAsBlobUrl(url);
@@ -3897,9 +3983,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
             }
           }
           done += 1;
-          bytes += Number(result.bytes) || 0;
+          if (!result.duplicateSkipped) bytes += Number(result.bytes) || 0;
           // 若 Chrome 沒有採用我們指定的檔名（伺服器 Content-Disposition 蓋掉），用本機整理工具自動改名/搬到正確位置
-          if (result.mismatch && !job.preserveFiles && S.options.autoFix && S.host.ok && S.host.downloadsRoot && result.actualPath) {
+          if (result.mismatch && !result.duplicateSkipped && !job.preserveFiles && S.options.autoFix && S.host.ok && S.host.downloadsRoot && result.actualPath) {
             try {
               const target = S.host.downloadsRoot.replace(/[\\/]+$/, '') + '\\' + file.path.split('/').join('\\');
               const fix = await sendMessage({ type: 'ACE_HOST_MOVE', downloadId: result.downloadId, moves: [{ from: result.actualPath, to: target }] });
@@ -4033,6 +4119,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
     .catch(() => {})
     .finally(startLocalStateSync);
   chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && Object.hasOwn(changes, KEY_AUTO)) applyAutoState(changes[KEY_AUTO].newValue);
     if (area === 'local' && !S.els.panel.hidden && (Object.hasOwn(changes, 'aceBrowserIntakeQueueV1') || Object.hasOwn(changes, 'aceBrowserIntakeAutoV1'))) refreshIntakeRecovery();
   });
   chrome.runtime.onMessage.addListener((message, sender) => {
